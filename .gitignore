@@ -1,0 +1,31 @@
+# --- Secrets et configuration locale (jamais versionnes) ---
+.env
+.env.*
+*.local.jsonc
+config/opencode.jsonc
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Logs et runs ---
+logs/
+*.log
+*.out
+
+# --- Modeles et poids (les blobs GGUF ne vont pas dans git) ---
+models/
+*.gguf
+*.safetensors
+
+# --- OS / editeurs ---
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

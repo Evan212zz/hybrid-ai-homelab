@@ -1,0 +1,129 @@
+{
+  // ============================================================================
+  // opencode.example.jsonc — configuration type pour une IA hybride
+  // Local : Ollama sur un serveur GPU (RTX 3060 12 Go) — par défaut localhost,
+  //         ou l'IP Tailscale du serveur (100.x.y.z) en déploiement distribué.
+  // Cloud : un gateway « cloud-gateway » compatible OpenAI, clé via la variable
+  //         d'environnement LLM_GATEWAY_API_KEY (jamais en clair dans le fichier).
+  //
+  // Installation : copier ce fichier vers
+  //   ~/.config/opencode/opencode.jsonc        (Linux/macOS)
+  //   %USERPROFILE%\.config\opencode\opencode.jsonc   (Windows)
+  // ============================================================================
+  "$schema": "https://opencode.ai/config.json",
+
+  "provider": {
+    // --------------------------------------------------------------------------
+    // Provider LOCAL : Ollama, API compatible OpenAI sur le port 11434.
+    // --------------------------------------------------------------------------
+    "local-ollama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Serveur GPU RTX 3060 (local ou Tailscale)",
+      "options": {
+        // Exécutable par défaut : même machine. Pour passer par le tunnel
+        // Tailscale, remplacer localhost par l'adresse de l'overlay (100.x.y.z).
+        "baseURL": "http://localhost:11434/v1",
+        // Ollama n'authentifie pas : valeur factice attendue par le SDK.
+        "apiKey": "ollama"
+      },
+      "models": {
+        "qwen2.5-coder:14b": {
+          // Modèle de code principal, en Q4_K_M (~9,5 Go de VRAM).
+          "name": "Qwen 2.5 Coder 14B (RTX 3060)",
+          "capabilities": {
+            "reasoning": false,
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          }
+        },
+        "qwen3:8b": {
+          // Petit modèle rapide pour sous-agents et micro-tâches (~5,5 Go).
+          "name": "Qwen 3 8B (RTX 3060)",
+          "capabilities": {
+            "reasoning": true,
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          }
+        }
+      }
+    },
+
+    // --------------------------------------------------------------------------
+    // Provider CLOUD : gateway compatible OpenAI (modèles frontières).
+    // Adapter baseURL et identifiants de modèles à votre fournisseur.
+    // --------------------------------------------------------------------------
+    "cloud-gateway": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Cloud gateway (modèles frontières)",
+      "options": {
+        "baseURL": "https://gateway.example.com/v1",
+        // La clé est injectée depuis l'environnement : jamais de secret en clair.
+        "apiKey": "{env:LLM_GATEWAY_API_KEY}"
+      },
+      "models": {
+        "frontier-large": {
+          // Raisonnement long, conception, gros arbitrages techniques.
+          "name": "Frontier Large (raisonnement)",
+          "capabilities": {
+            "reasoning": true,
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          }
+        },
+        "frontier-fast": {
+          // Agent de travail quotidien : rapide, outils, vision.
+          "name": "Frontier Fast (agent de travail)",
+          "capabilities": {
+            "reasoning": false,
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          }
+        },
+        "frontier-long-context": {
+          // Repli pour les contextes > 100k tokens (audits de gros dépôts).
+          "name": "Frontier Long Context",
+          "limit": {
+            "context": 800000,
+            "output": 100000
+          }
+        }
+      }
+    }
+  },
+
+  // Modèle par défaut : le plus économique pour l'agent principal.
+  "model": "cloud-gateway/frontier-fast",
+
+  // --------------------------------------------------------------------------
+  // Routage des sous-agents du /swarm : chaque rôle est collé au modèle le
+  // plus adapté à sa charge (principe : le GPU local absorbe le volume).
+  // --------------------------------------------------------------------------
+  "agent": {
+    "explorer": {
+      // Cartographie de code : lecture seule, modèle local gratuit.
+      "model": "local-ollama/qwen3:8b"
+    },
+    "coder": {
+      // Implémentation : gros volume de tokens de code → GPU local.
+      "model": "local-ollama/qwen2.5-coder:14b"
+    },
+    "reviewer": {
+      // Revue de code : exigence de qualité → gateway Cloud.
+      "model": "cloud-gateway/frontier-large"
+    }
+  },
+
+  // --------------------------------------------------------------------------
+  // Garde-fous de permissions : le shell et l'édition demandent validation
+  // humaine hors du périmètre de l'agent.
+  // --------------------------------------------------------------------------
+  "permission": {
+    "bash": "ask",
+    "edit": "ask",
+    "webfetch": "allow"
+  }
+}

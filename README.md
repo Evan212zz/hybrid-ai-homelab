@@ -1,0 +1,141 @@
+# Hybrid AI Homelab
+
+Vitrine d'une **architecture d'IA hybride distribuée** : un poste portable léger
+orchesitre des agents IA qui répartissent la charge entre un **gateway Cloud**
+(modèles frontières) et un **serveur GPU local** (RTX 3060 12 Go, Ollama), reliés
+par un tunnel **Tailscale / WireGuard**.
+
+> Toutes les valeurs sensibles de ce dépôt sont volontairement génériques :
+> adresse Tailscale notée `100.x.y.z`, chemin utilisateur noté `<USER>`,
+> gateway Cloud noté `cloud-gateway` / `LLM_GATEWAY_API_KEY`.
+
+---
+
+## 1. Le besoin
+
+Un développeur nomade veut utiliser des agents de code IA (OpenCode) partout avec
+son portable, **sans** :
+
+- saturer une machine portable (pas de GPU dédié, autonomie, bruit, chaleur) ;
+- payer systématiquement des appels Cloud pour des tâches banales (relecture,
+  extractions JSON, tests) ;
+- envoyer tout son code source chez un tiers (souveraineté des données).
+
+La réponse : une **bascule intelligente par tâche**.
+
+| Type de tâche | Cible | Pourquoi |
+|---|---|---|
+| Conception, raisonnement complexe, vision | Gateway Cloud (modèle frontière) | Qualité maximale, latence acceptable |
+| Génération de code, gros volume de tokens | GPU local 14B quantifié | Gratuit, privé, débit soutenu |
+| Micro-tâches (naming, formatage, tests) | GPU local 8B | Réponse < 2 s, coût nul |
+
+## 2. Schéma d'architecture
+
+```text
+┌───────────────────────────────────┐                ┌────────────────────────────────────┐
+│  Poste portable (CPU léger)       │   Tailscale    │  Serveur GPU Windows                │
+│                                   │   WireGuard    │  RTX 3060 — 12 Go VRAM              │
+│  OpenCode (CLI / IDE / Web)       │◄──────────────►│                                     │
+│   • agent orchestrateur           │  overlay net   │  Ollama — API OpenAI :11434/v1      │
+│   • commande /swarm → sous-agents │  100.x.y.z     │   • qwen2.5-coder:14b (GGUF Q4_K_M) │
+│   • outils : éditeur, shell,      │                │   • qwen3:8b        (GGUF Q4_K_M)   │
+│     tests, git                    │                │                                     │
+└───────────────┬───────────────────┘                └─────────────────────────────────────┘
+                │
+                │  HTTPS — API compatible OpenAI
+                ▼
+        ┌───────────────────┐
+        │  cloud-gateway    │   modèles frontières : raisonnement, vision, contexte long
+        └───────────────────┘
+```
+
+Deux providers OpenAI-compatible déclarés dans OpenCode (`config/opencode.example.jsonc`) :
+
+- `local-ollama/*` → le serveur GPU, joignable en local (`http://localhost:11434/v1`)
+  ou via le tunnel Tailscale (`http://100.x.y.z:11434/v1`) ;
+- `cloud-gateway/*` → le gateway Cloud, avec repli automatique si l'endpoint local
+  est froid ou injoignable (timeout court côté client).
+
+## 3. Choix techniques
+
+### 3.1 Quantification GGUF (Q4–Q8) sur 12 Go de VRAM
+
+Les modèles servis par Ollama sont des poids **GGUF quantifiés** : on accepte une
+perte de qualité marginale contre un facteur 2 à 4 sur l'empreinte mémoire.
+
+| Modèle | Quantization | Poids ≈ | Tient dans 12 Go ? | Rôle |
+|---|---|---|---|---|
+| `qwen2.5-coder:14b` | Q4_K_M | ~9,5 Go | ✅ (avec KV-cache q8_0) | agent de code principal |
+| `qwen3:8b` | Q4_K_M | ~5,5 Go | ✅ (deux modèles co-résidents possibles) | micro-tâches, sous-agents |
+| `qwen3:8b` | Q8_0 | ~8,5 Go | ⚠️ limite (contexte court) | qualité max sur petits contextes |
+| 32B class | Q4_K_M | ~19 Go | ❌ | réservé au Cloud |
+
+Règle empirique : **Q4_K_M par défaut**, Q8_0 uniquement quand un petit modèle
+doit tenir un contexte court avec la meilleure fidélité possible.
+
+### 3.2 Optimisation mémoire côté serveur
+
+Le budget VRAM se joue surtout sur le **KV-cache**, pas seulement sur les poids :
+
+| Variable | Effet |
+|---|---|
+| `OLLAMA_FLASH_ATTENTION=1` | active l'attention flash : réduit la mémoire intermédiaire et accélère le préfill |
+| `OLLAMA_KV_CACHE_TYPE=q8_0` | quantifie le KV-cache en 8 bits : ~2× moins de VRAM pour le contexte, impact qualité négligeable |
+| `OLLAMA_CONTEXT_LENGTH=16384` | plafond de contexte à 16k : assez pour un module de code complet, évite la mort par 128k sur un 12 Go |
+| `OLLAMA_NUM_PARALLEL=1` / `OLLAMA_MAX_LOADED_MODELS=1` | une requête à la fois : pas de thrashing de poids entre modèles |
+| `OLLAMA_KEEP_ALIVE` | garde le modèle chaud entre deux appels pour les agents bavards |
+
+Tout est automatisé dans **`scripts/start-ollama-gpu.ps1`**.
+
+### 3.3 Orchestration multi-agents OpenCode
+
+- **`/swarm`** : commande personnalisée qui découpe un objectif en tickets, les
+  route vers des sous-agents spécialisés et sérialise les écritures.
+- **Sous-agents à rôle unique** (voir `agents/AGENTS.example.md`) :
+  - `explorer` / `reviewer` : **lecture seule** (pas d'outil d'édition) ;
+  - `coder` : écriture bornée aux fichiers qu'on lui assigne ;
+  - `tester` : ne fait que lancer et lire les tests.
+- **Revue de code obligatoire** : aucun commit sans verdict `APPROVED` d'un agent
+  de revue (gate bloquant dans le script de synchronisation / CI).
+- **Garde-fous de permissions** : `permission` dans `opencode.jsonc`
+  (`bash: ask`, `edit: ask` hors périmètre), secrets lus par `{env:...}` et
+  jamais en clair, quota quotidien d'appels, fixtures protégées.
+
+## 4. Démarrage rapide en 3 étapes
+
+```powershell
+# ── Étape 1 : sur le serveur GPU — démarrer Ollama optimisé VRAM ────────────
+.\scripts\start-ollama-gpu.ps1
+ollama pull qwen2.5-coder:14b
+ollama pull qwen3:8b
+
+# ── Étape 2 : depuis le portable — vérifier le cluster ──────────────────────
+python scripts/check_cluster.py                                  # serveur local
+python scripts/check_cluster.py --url http://100.x.y.z:11434/v1  # via Tailscale
+
+# ── Étape 3 : brancher OpenCode ─────────────────────────────────────────────
+# copier config/opencode.example.jsonc vers ~/.config/opencode/opencode.jsonc,
+# renseigner baseURL / modèles, puis :
+$env:LLM_GATEWAY_API_KEY = "remplacer-par-votre-cle"
+```
+
+## 5. Structure du dépôt
+
+```text
+hybrid-ai-homelab/
+├── README.md                      ← ce fichier
+├── LICENSE                        ← MIT
+├── .gitignore
+├── config/
+│   └── opencode.example.jsonc     ← config OpenCode commentée (2 providers + capacités)
+├── agents/
+│   ├── README.md                  ← comment adapter le modèle d'instructions
+│   └── AGENTS.example.md          ← garde-fous : lecture/écriture, tests, boucle de revue
+└── scripts/
+    ├── start-ollama-gpu.ps1       ← env vars VRAM/KV-cache + ollama serve
+    └── check_cluster.py           ← sonde /v1/models + latence (stdlib uniquement)
+```
+
+## 6. Licence
+
+MIT — voir `LICENSE`.
