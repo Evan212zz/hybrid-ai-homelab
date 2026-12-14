@@ -1,6 +1,5 @@
-Je suis étudiant en 1ʳᵉ année de BTS SIO (option SISR) et j’ai monté ce projet pour automatiser ma recherche de stage de fin d’année sans envoyer de spam.
-J’ai utilisé des agents IA (OpenCode + modèles locaux et cloud) pour générer une grande partie du code et des tests : mon rôle a été de découper le besoin, poser 
-les règles de sécurité (validation humaine avant envoi, filtres RGPD, machine à états) et vérifier que tout tourne proprement.
+Ce dépôt documente la configuration que j’ai bricolée pour faire tourner des modèles IA locaux sur ma tour fixe (RTX 3060 12 Go) et y accéder depuis mon PC portable via Tailscale.
+L’objectif est simple : apprendre comment fonctionne l’inférence locale, économiser des crédits d’API cloud et tester le pilotage d’agents de code en combinant GPU local et modèles cloud.
 
 # Hybrid AI Homelab
 
