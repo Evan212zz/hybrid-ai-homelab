@@ -1,12 +1,19 @@
-Ce dépôt documente la configuration que j’ai bricolée pour faire tourner des modèles IA locaux sur ma tour fixe (RTX 3060 12 Go) et y accéder depuis mon PC portable via Tailscale.
-L’objectif est simple : apprendre comment fonctionne l’inférence locale, économiser des crédits d’API cloud et tester le pilotage d’agents de code en combinant GPU local et modèles cloud.
-
 # Hybrid AI Homelab
 
-Vitrine d'une **architecture d'IA hybride distribuée** : un poste portable léger
-orchesitre des agents IA qui répartissent la charge entre un **gateway Cloud**
-(modèles frontières) et un **serveur GPU local** (RTX 3060 12 Go, Ollama), reliés
-par un tunnel **Tailscale / WireGuard**.
+Je suis étudiant en 1ʳᵉ année de BTS SIO (option SISR) et j'ai bricolé ce labo IA
+chez moi pour comprendre ce qui se passe vraiment quand un modèle ne tourne pas
+chez quelqu'un d'autre.
+
+Le montage est simple : une tour fixe avec une **RTX 3060 (12 Go de VRAM)** reste à
+la maison avec **Ollama** dessus, et mon PC portable léger la rejoint via
+**Tailscale** (un tunnel privé entre mes deux machines, rien d'exposé sur Internet).
+Depuis le portable, les modèles locaux s'exécutent sur la tour et **OpenCode** s'en
+sert pour m'assister pendant que je code. Quand le local ne suffit pas (gros
+raisonnement, très long contexte), je bascule sur une API cloud.
+
+Ce que ça m'apporte : une inférence gratuite, mon code qui reste à la maison, et
+surtout l'apprentissage — l'assemblage du GPU, du réseau et des agents de code est
+plus formateur que n'importe quel tutoriel.
 
 > Toutes les valeurs sensibles de ce dépôt sont volontairement génériques :
 > adresse Tailscale notée `100.x.y.z`, chemin utilisateur noté `<USER>`,
@@ -16,8 +23,8 @@ par un tunnel **Tailscale / WireGuard**.
 
 ## 1. Le besoin
 
-Un développeur nomade veut utiliser des agents de code IA (OpenCode) partout avec
-son portable, **sans** :
+Je voulais utiliser des agents de code IA (OpenCode) partout avec mon portable,
+**sans** :
 
 - saturer une machine portable (pas de GPU dédié, autonomie, bruit, chaleur) ;
 - payer systématiquement des appels Cloud pour des tâches banales (relecture,
