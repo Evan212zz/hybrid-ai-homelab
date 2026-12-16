@@ -1,0 +1,42 @@
+[
+  {
+    "question": "Quel modèle de code fait tourner le serveur GPU local ?",
+    "expected_file": "00-Cockpit/serveur-gpu.md"
+  },
+  {
+    "question": "Comment joindre la tour depuis le portable sans rien exposer sur Internet ?",
+    "expected_file": "00-Cockpit/tailscale.md"
+  },
+  {
+    "question": "Quelle variable quantifie le KV-cache en 8 bits pour économiser la VRAM ?",
+    "expected_file": "01-Projets/ollama-env.md"
+  },
+  {
+    "question": "Combien de VRAM occupe le modèle 14B quantifié avec le KV-cache q8_0 ?",
+    "expected_file": "01-Projets/ollama-env.md"
+  },
+  {
+    "question": "Quel flag démarre la vérification rapide de l'environnement avant la suite de tests ?",
+    "expected_file": "01-Projets/pipeline-revue.md"
+  },
+  {
+    "question": "Quel agent rend le verdict bloquant avant un commit ?",
+    "expected_file": "01-Projets/pipeline-revue.md"
+  },
+  {
+    "question": "Que signifie le code HTTP 524 renvoyé par le gateway ?",
+    "expected_file": "02-BTS-SIO/reseau-depannage.md"
+  },
+  {
+    "question": "Quelle commande affiche l'adresse overlay d'un pair du réseau maillé ?",
+    "expected_file": "00-Cockpit/tailscale.md"
+  },
+  {
+    "question": "Quelle quantization est retenue par défaut pour tenir dans 12 Go de VRAM ?",
+    "expected_file": "00-Cockpit/serveur-gpu.md"
+  },
+  {
+    "question": "Comment diagnostiquer un résolveur DNS lent qui fait paraître le réseau coupable ?",
+    "expected_file": "02-BTS-SIO/reseau-depannage.md"
+  }
+]

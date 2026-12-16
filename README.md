@@ -111,7 +111,51 @@ Tout est automatisé dans **`scripts/start-ollama-gpu.ps1`**.
   (`bash: ask`, `edit: ask` hors périmètre), secrets lus par `{env:...}` et
   jamais en clair, quota quotidien d'appels, fixtures protégées.
 
-## 4. Démarrage rapide en 3 étapes
+## 4. Moteur de mémoire locale consultable (`brain`)
+
+V1 d'une « mémoire » locale, sobre et en lecture seule : les notes Markdown
+(coffre de type Obsidian) sont indexées dans **SQLite FTS5**, puis interrogées
+en BM25 avec des **citations exactes** (`note > section (ligne X) : extrait`)
+construites en Python pur — aucun LLM n'invente de lien. Bibliothèque standard
+uniquement (`sqlite3`, `pathlib`, `hashlib`, `urllib.request`) : rien à installer.
+
+```powershell
+# ── Indexation incrémentale (SHA-256 ; suppressions/renommages purgés) ───────
+python -m brain index --vault "C:\chemin\vers\le-coffre" --db brain.db `
+    --allow 00-Cockpit 01-Projets 02-BTS-SIO
+
+# ── Recherche : résultats sourcés en premier, requête dégonflée sans erreur ──
+python -m brain search "KV-cache VRAM" --vault "C:\chemin\vers\le-coffre" --db brain.db --top 5
+
+# ── Question : synthèse via Ollama local, sinon extraits locaux ──────────────
+python -m brain ask "combien de VRAM occupe le 14B ?" --vault "C:\chemin\vers\le-coffre" --db brain.db `
+    --model qwen2.5-coder:14b --ollama-url http://127.0.0.1:11434
+
+# ── Benchmark Recall@3 sur le coffre de démo (objectif >= 8/10) ──────────────
+python -m brain eval --vault examples/demo_vault --questions examples/eval_questions.json
+```
+
+Garanties de la V1 :
+
+- **lecture seule** : le coffre n'est jamais écrit, seul `brain.db` (ignoré par
+  git) est modifié ;
+- **allowlist stricte** : seuls les dossiers passés à `--allow` sont indexés ;
+  `.obsidian`, `.git`, `.venv` et `node_modules` sont toujours exclus ;
+- **aucun repli cloud** : si Ollama est injoignable ou dépasse le timeout de
+  3 s, `ask` affiche proprement `[Ollama indisponible — extraits locaux
+  uniquement]` suivi des passages trouvés ;
+- **rien de personnel dans le dépôt** : chemins et endpoints passent uniquement
+  par arguments CLI ou variables d'environnement (`BRAIN_VAULT_PATH`,
+  `BRAIN_DB_PATH`, `OLLAMA_HOST`).
+
+Tests (le runner `pytest` reste le seul outil à installer) :
+
+```powershell
+python -m pip install pytest
+python -m pytest tests/test_brain.py -q
+```
+
+## 5. Démarrage rapide en 3 étapes
 
 ```powershell
 # ── Étape 1 : sur le serveur GPU — démarrer Ollama optimisé VRAM ────────────
@@ -129,13 +173,24 @@ python scripts/check_cluster.py --url http://100.x.y.z:11434/v1  # via Tailscale
 $env:LLM_GATEWAY_API_KEY = "remplacer-par-votre-cle"
 ```
 
-## 5. Structure du dépôt
+## 6. Structure du dépôt
 
 ```text
 hybrid-ai-homelab/
 ├── README.md                      ← ce fichier
 ├── LICENSE                        ← MIT
 ├── .gitignore
+├── brain.py                       ← relais : `python -m brain` depuis la racine
+├── src/brain/
+│   ├── indexer.py                 ← index incrémental SQLite FTS5 (SHA-256, allowlist)
+│   ├── search.py                  ← BM25 + citations vérifiées sur disque (Python pur)
+│   ├── cli.py                     ← CLI lecture seule : index / search / ask / eval
+│   └── __main__.py                ← point d'entrée `python -m brain`
+├── examples/
+│   ├── demo_vault/                ← 5 notes techniques fictives (démo testable)
+│   └── eval_questions.json        ← 10 questions — benchmark Recall@3
+├── tests/
+│   └── test_brain.py              ← indexation, allowlist, caractères spéciaux, repli, eval
 ├── config/
 │   └── opencode.example.jsonc     ← config OpenCode commentée (2 providers + capacités)
 ├── agents/
@@ -146,6 +201,6 @@ hybrid-ai-homelab/
     └── check_cluster.py           ← sonde /v1/models + latence (stdlib uniquement)
 ```
 
-## 6. Licence
+## 7. Licence
 
 MIT — voir `LICENSE`.

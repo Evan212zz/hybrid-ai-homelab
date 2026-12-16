@@ -14,6 +14,9 @@ venv/
 .mypy_cache/
 .ruff_cache/
 
+# --- Base locale du moteur de mémoire (générée par `python -m brain index`) ---
+brain.db*
+
 # --- Logs et runs ---
 logs/
 *.log
