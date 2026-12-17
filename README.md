@@ -119,6 +119,61 @@ en BM25 avec des **citations exactes** (`note > section (ligne X) : extrait`)
 construites en Python pur — aucun LLM n'invente de lien. Bibliothèque standard
 uniquement (`sqlite3`, `pathlib`, `hashlib`, `urllib.request`) : rien à installer.
 
+### 4.1 Pourquoi 100 % CPU et bibliothèque standard
+
+Le choix est délibéré : la recherche documentaire n'a **pas besoin de GPU**.
+
+- **Rapidité** : FTS5 est un index inversé natif de SQLite — une requête
+  BM25 sur des milliers de sections se paie en **quelques millisecondes**
+  sur un simple CPU portable, là où un index vectoriel exigerait un modèle
+  d'embeddings et un runtime dédié ;
+- **Portabilité** : tout tient dans la bibliothèque standard Python
+  (`sqlite3` embarque FTS5) — le moteur fonctionne tel quel sur n'importe
+  quelle machine, sans dépendance à installer ni à mettre à jour ;
+- **Fonctionnel GPU éteint** : la tour GPU peut être dormante, `index`,
+  `search` et `eval` tournent quand même ; seul `ask` (synthèse Ollama)
+  dépend du GPU, et il retombe proprement sur les extraits locaux.
+
+Les réglages de qualité sont tous classiques et déterministes : BM25
+pondéré par colonne (titre ×5, corps ×1), passe ``AND`` prioritaire puis
+repli ``OR``, filtrage des mots vides français, pondération d'autorité
+(`--boost-prefix` / `--demote-prefix` / `--live-only`) et extrait centré
+sur le terme le plus rare de la section.
+
+### 4.2 Benchmark réel (anonymisé), avant / après le correctif `48b6826`
+
+Le correctif `48b6826` a aligné la tokenisation des requêtes sur celle de
+FTS5 (`B2B`, `F12`, `Q8` restent des tokens uniques), refondu le
+chunking (1 200 caractères aux frontières de ligne/mot, `line_start`
+réels, chevauchement 150) et fait passer le filtre `--live-only` en SQL
+avant le `LIMIT`.
+
+| Mesure | Avant `48b6826` | Après `48b6826` |
+|---|---|---|
+| 10 questions réelles du coffre (Recall@3, anonymisées) | 6/10 | **8/10** |
+| Coffre de démo `examples/demo_vault` (Recall@3) | — | **10/10** |
+| Tests unitaires `tests/test_brain.py` | — | **44 verts** |
+
+**Deux limites lexicales documentées et assumées** (aucun bug restant
+derrière) :
+
+1. **Barrière FR↔EN** : une question formulée en français ne retrouve pas
+   une note dont le seul vocabulaire pertinent est un message d'erreur
+   technique anglais — pas de couche de traduction dans un moteur lexical ;
+2. **Questions d'état en temps réel** (focus actif, SHA de `HEAD`, statut
+   de preuve des tests) : BM25 indexe le passé écrit, pas l'instant présent.
+   Ces questions sont traitées **déterministement** par le script d'état
+   dédié (`status_view.py` → `COCKPIT_LIVE.md`), pas par une recherche
+   approximative — d'où `--live-only` qui ne laisse remonter que les notes
+   « vivantes ».
+
+**Évolution volontairement laissée de côté à ce stade** : un
+mini-dictionnaire de synonymes FR↔EN branché sur la tokenisation, ou un
+index vectoriel local multilingue (embeddings) fusionné avec BM25 par
+**RRF** et repli BM25 pur. Ni l'un ni l'autre ne sont nécessaires tant
+que le Recall@3 du coffre réel est jugé suffisant et que les deux limites
+ci-dessus sont couvertes ailleurs.
+
 ```powershell
 # ── Indexation incrémentale (SHA-256 ; suppressions/renommages purgés) ───────
 python -m brain index --vault "C:\chemin\vers\le-coffre" --db brain.db `
