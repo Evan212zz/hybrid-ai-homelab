@@ -124,6 +124,10 @@ uniquement (`sqlite3`, `pathlib`, `hashlib`, `urllib.request`) : rien à install
 python -m brain index --vault "C:\chemin\vers\le-coffre" --db brain.db `
     --allow 00-Cockpit 01-Projets 02-BTS-SIO
 
+# ── Exclure des dossiers (notes déjà indexées qui correspondent = purgées) ───
+python -m brain index --vault "C:\chemin\vers\le-coffre" --db brain.db `
+    --exclude tests examples/demo_vault "*/examples/demo_vault"
+
 # ── Recherche : résultats sourcés en premier, requête dégonflée sans erreur ──
 python -m brain search "KV-cache VRAM" --vault "C:\chemin\vers\le-coffre" --db brain.db --top 5
 
@@ -141,6 +145,13 @@ Garanties de la V1 :
   git) est modifié ;
 - **allowlist stricte** : seuls les dossiers passés à `--allow` sont indexés ;
   `.obsidian`, `.git`, `.venv` et `node_modules` sont toujours exclus ;
+- **`--exclude`** : motifs de dossiers ou sous-chemins (`tests`,
+  `examples/demo_vault`, `*/examples/demo_vault`) comparés aux chemins
+  relatifs normalisés en `/` ; une note déjà indexée qui correspond est
+  purgée de SQLite/FTS5 (comptée dans `removed`) ;
+- **recherche propre** : mots vides français retirés des questions longues,
+  résultats dédupliqués par `(note, section)` — le meilleur score BM25 est
+  conservé — et citations revérifiées sur disque ;
 - **aucun repli cloud** : si Ollama est injoignable ou dépasse le timeout de
   3 s, `ask` affiche proprement `[Ollama indisponible — extraits locaux
   uniquement]` suivi des passages trouvés ;

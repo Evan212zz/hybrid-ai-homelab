@@ -1,7 +1,7 @@
 """Interface CLI en lecture seule du moteur de mémoire locale.
 
 Usage :
-    python -m brain index  --vault <chemin> --db <chemin> [--allow DIR ...]
+    python -m brain index  --vault <chemin> --db <chemin> [--allow DIR ...] [--exclude MOTIF ...]
     python -m brain search "<requete>" --vault <chemin> --db <chemin> [--top 5]
     python -m brain ask    "<question>" --vault <chemin> --db <chemin> [--model M]
     python -m brain eval   --vault examples/demo_vault --questions examples/eval_questions.json
@@ -82,7 +82,8 @@ def cmd_index(args: argparse.Namespace) -> int:
     vault = _resolve_vault(args)
     db = _resolve_db(args)
     allow = list(args.allow) if args.allow else ["."]
-    summary = index_vault(vault, db, allow)
+    exclude = list(args.exclude) if args.exclude else None
+    summary = index_vault(vault, db, allow, exclude)
     print(
         f"indexation : indexed={summary.indexed} unchanged={summary.unchanged} "
         f"removed={summary.removed} chunks_total={summary.chunks_total}"
@@ -192,6 +193,14 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         metavar="DIR",
         help="sous-dossiers autorisés (défaut : ['.'])",
+    )
+    p_index.add_argument(
+        "--exclude",
+        nargs="+",
+        metavar="MOTIF",
+        help="dossiers/sous-chemins à exclure (ex. tests examples/demo_vault "
+        "'*/examples/demo_vault') ; les notes déjà indexées qui correspondent "
+        "sont purgées",
     )
     p_index.set_defaults(func=cmd_index)
 

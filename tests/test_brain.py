@@ -176,6 +176,72 @@ def test_allowlist_is_strict_and_ignores_internal_dirs(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------
+# Exclusion (--exclude) : saut à l'indexation + purge des entrées existantes
+# --------------------------------------------------------------------------
+
+def test_exclude_skips_matching_paths(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    write_note(vault / "01-Projets" / "note.md", "# Note\ncontenu projet\n")
+    write_note(vault / "examples" / "demo_vault" / "x.md", "# X\ncontenu exemple\n")
+    write_note(vault / "tests" / "t.md", "# T\ncontenu test\n")
+    write_note(vault / "profond" / "a" / "b" / "c.md", "# C\ncontenu profond\n")
+    write_note(vault / "a" / "b" / "d.md", "# D\ncontenu racine\n")
+    db = tmp_path / "brain.db"
+
+    index_vault(vault, db, ["."], exclude=["tests", "examples/demo_vault", "*/a/b"])
+    # `*/a/b` impose un dossier parent : a/b à la racine survit.
+    assert indexed_paths(db) == {"01-Projets/note.md", "a/b/d.md"}
+    assert search_vault(db, "exemple", vault=vault) == []
+    assert search_vault(db, "profond", vault=vault) == []
+
+
+def test_exclude_purges_previously_indexed_notes(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    write_note(vault / "01-Projets" / "note.md", "# Note\ncontenu projet\n")
+    write_note(vault / "examples" / "demo_vault" / "x.md", "# X\ncontenu exemple\n")
+    db = tmp_path / "brain.db"
+
+    first = index_vault(vault, db, ["."])
+    assert first.indexed == 2
+    assert search_vault(db, "exemple", vault=vault)
+
+    second = index_vault(vault, db, ["."], exclude=["examples/demo_vault"])
+    assert (second.indexed, second.unchanged, second.removed) == (0, 1, 1)
+    assert indexed_paths(db) == {"01-Projets/note.md"}
+    assert search_vault(db, "exemple", vault=vault) == []
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chunks WHERE rel_path='examples/demo_vault/x.md'"
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH '\"exemple\"'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_index_cli_accepts_exclude(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vault = tmp_path / "vault"
+    write_note(vault / "01-Projets" / "note.md", "# Note\ncontenu projet\n")
+    write_note(vault / "tests" / "t.md", "# T\ncontenu test\n")
+    db = tmp_path / "brain.db"
+
+    main(["index", "--vault", str(vault), "--db", str(db)])
+    assert indexed_paths(db) == {"01-Projets/note.md", "tests/t.md"}
+
+    code = main(
+        ["index", "--vault", str(vault), "--db", str(db), "--exclude", "tests"]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "removed=1" in out
+    assert indexed_paths(db) == {"01-Projets/note.md"}
+
+
+# --------------------------------------------------------------------------
 # BM25 : requêtes avec caractères spéciaux
 # --------------------------------------------------------------------------
 
@@ -184,8 +250,9 @@ def test_allowlist_is_strict_and_ignores_internal_dirs(tmp_path: Path) -> None:
     [
         ("--preflight", '"preflight"'),
         ("524", '"524"'),
-        ('que faire avec "guillemets" et * ? (parenthèses) ^:', '"que" OR "faire" OR "avec" OR "guillemets" OR "et" OR "parenthèses"'),
+        ('que faire avec "guillemets" et * ? (parenthèses) ^:', '"faire" OR "guillemets" OR "parenthèses"'),  # mots vides retirés
         ("!!! ???", ""),
+        ("c'est la", '"c" OR "est" OR "la"'),  # repli : tous les tokens si le filtre vide
     ],
 )
 def test_sanitize_query_never_breaks_fts_syntax(raw: str, expected: str) -> None:
@@ -231,6 +298,117 @@ def test_search_citations_are_exact_and_verified(tmp_path: Path) -> None:
 
     # Base inexistante : pas d'erreur, aucun résultat.
     assert search_vault(tmp_path / "absent.db", "introuvable", vault=vault) == []
+
+
+# --------------------------------------------------------------------------
+# Déduplication (rel_path, section_title) + questions longues en français
+# --------------------------------------------------------------------------
+
+def test_search_deduplicates_by_path_and_section(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    lignes = "\n".join(f"alpha alpha ligne {i} " + "x" * 110 for i in range(6))
+    write_note(vault / "longue.md", f"# Longue section\n{lignes}\n")
+    write_note(vault / "courte.md", "# Autre section\n" + "y " * 140 + "alpha\n")
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    # Sans déduplication, les deux slots seraient deux fenêtres de la même
+    # section de longue.md ; ici chaque (rel_path, section_title) apparaît une
+    # fois, avec le meilleur score BM25 conservé.
+    hits = search_vault(db, "alpha", top=2, vault=vault)
+    assert len(hits) == 2
+    keys = {(h.rel_path, h.section_title) for h in hits}
+    assert len(keys) == 2
+    assert {h.rel_path for h in hits} == {"longue.md", "courte.md"}
+    assert hits[0].rel_path == "longue.md"
+
+
+def test_long_french_question_returns_relevant_excerpts(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    corps = "\n".join(f"point de contexte numéro {i}" for i in range(1, 15))
+    write_note(
+        vault / "00-Cockpit" / "focus.md",
+        "# Focus de la semaine\n" + corps + "\n"
+        "Le focus actif du cockpit : stage BTS SIO, WIP = 1.\n"
+        "Rien d'autre ne passe avant la revue de vendredi matin.\n",
+    )
+    write_note(
+        vault / "01-Projets" / "stage.md",
+        "# Candidature stage\n"
+        "Prochaine action : envoyer la candidature au tuteur.\n",
+    )
+    write_note(
+        vault / "02-BTS-SIO" / "reseau.md",
+        "# Codes HTTP\nle passerelle renvoie 524 sur timeout\n",
+    )
+    write_note(
+        vault / "01-Projets" / "pipeline.md",
+        "# Preflight\nla campagne démarre avec --preflight puis court\n",
+    )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    hits = search_vault(
+        db,
+        "Quel est mon focus actif et quelle est la prochaine action ?",
+        top=5,
+        vault=vault,
+    )
+    # Les mots vides sont retirés et la longue section reste vérifiable sur
+    # disque : plusieurs extraits pertinents, pas un seul.
+    assert len(hits) >= 2
+    assert {"00-Cockpit/focus.md", "01-Projets/stage.md"} <= {
+        h.rel_path for h in hits
+    }
+    extraits = " ".join(h.snippet.lower() for h in hits)
+    assert "focus actif" in extraits
+    assert "prochaine action" in extraits
+
+    # Pas de régression sur les termes techniques exacts.
+    assert [h.rel_path for h in search_vault(db, "524", top=5, vault=vault)] == [
+        "02-BTS-SIO/reseau.md"
+    ]
+    assert [
+        h.rel_path for h in search_vault(db, "--preflight", top=5, vault=vault)
+    ] == ["01-Projets/pipeline.md"]
+
+
+def test_ask_cli_long_french_question_prints_several_excerpts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise urllib.error.URLError("ollama hors ligne")
+
+    monkeypatch.setattr("urllib.request.urlopen", refuse)
+    vault = tmp_path / "vault"
+    corps = "\n".join(f"point de contexte numéro {i}" for i in range(1, 15))
+    write_note(
+        vault / "focus.md",
+        "# Focus de la semaine\n" + corps + "\n"
+        "Le focus actif est le stage ; la prochaine action est dater la candidature.\n"
+        "Rien d'autre ne passe avant la revue de vendredi matin.\n",
+    )
+    write_note(
+        vault / "stage.md",
+        "# Candidature stage\nProchaine action : envoyer la candidature au tuteur.\n",
+    )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    code = main(
+        [
+            "ask",
+            "Quel est mon focus actif et quelle est la prochaine action ?",
+            "--vault",
+            str(vault),
+            "--db",
+            str(db),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert OLLAMA_FALLBACK in out
+    assert "focus.md >" in out and "stage.md >" in out
 
 
 # --------------------------------------------------------------------------

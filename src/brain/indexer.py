@@ -113,6 +113,36 @@ def _chunks_for(rel_path: str, sections: Sequence[dict]) -> list[tuple]:
     return chunks
 
 
+def normalize_rel_path(path: str) -> str:
+    """Chemin relatif normalisé : séparateurs ``/``, sans ``./`` ni vide."""
+    parts = [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
+    return "/".join(parts)
+
+
+def compile_excludes(patterns: Sequence[str] | None) -> list[re.Pattern]:
+    """Motifs ``--exclude`` -> regex ancrées sur les chemins normalisés.
+
+    Un motif correspond à un dossier/préfixe ou à un sous-chemin exact :
+    ``tests`` exclut ``tests`` et tout son contenu (à la racine ou comme
+    sous-chemin), ``examples/demo_vault`` exclut ce sous-chemin où qu'il
+    soit, ``*/examples/demo_vault`` impose au moins un dossier parent.
+    ``*`` tout entier exclut tout.
+    """
+    compiled: list[re.Pattern] = []
+    for pattern in patterns or ():
+        norm = normalize_rel_path(pattern)
+        if not norm:
+            continue
+        if norm == "*":
+            body = ".*"
+        else:
+            body = "/".join(
+                "[^/]*" if part == "*" else re.escape(part) for part in norm.split("/")
+            )
+        compiled.append(re.compile(rf"^(?:.*/)?{body}(?:/.*)?$"))
+    return compiled
+
+
 def iter_markdown_files(vault: Path, allowlist: Sequence[str]) -> list[Path]:
     """Fichiers ``.md`` des sous-dossiers autorisés, ignorés exclus, triés.
 
@@ -178,17 +208,23 @@ def index_vault(
     vault: Path,
     db_path: Path,
     allowlist: Sequence[str] = (".",),
+    exclude: Sequence[str] | None = None,
 ) -> IndexSummary:
     """Indexe (incrémentalement) les ``.md`` autorisés du coffre dans FTS5.
 
     - fichiers nouveaux ou SHA-256 différent -> sections réindexées ;
     - fichiers inchangés -> sautés ;
     - fichiers disparus/renommés sur disque -> purgés de ``chunks`` et
-      ``chunks_fts``.
+      ``chunks_fts`` ;
+    - ``exclude`` : motifs de dossiers/sous-chemins (``tests``,
+      ``examples/demo_vault``, ``*/examples/demo_vault``) comparés aux
+      chemins relatifs normalisés en ``/`` ; une note déjà indexée qui
+      correspond à un motif est purgée (comptée dans ``removed``).
     """
     vault = Path(vault).resolve()
     if not vault.is_dir():
         raise FileNotFoundError(f"coffre introuvable : {vault}")
+    excluded = compile_excludes(exclude)
     conn = open_db(db_path)
     try:
         known = {row["rel_path"]: row["sha256"] for row in conn.execute(
@@ -199,6 +235,8 @@ def index_vault(
 
         for path in iter_markdown_files(vault, allowlist):
             rel = path.relative_to(vault).as_posix()
+            if any(rx.match(rel) for rx in excluded):
+                continue  # motif exclu : purgé plus bas via known - on_disk
             on_disk.add(rel)
             digest = sha256_file(path)
             if known.get(rel) == digest:
