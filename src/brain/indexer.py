@@ -20,8 +20,14 @@ IGNORED_DIRS = frozenset({".obsidian", ".git", ".venv", "node_modules"})
 #: Titres Markdown conservés comme bornes de section (``#``, ``##``, ``###``).
 _HEADING_RE = re.compile(r"^(#{1,3})[ \t]+(.*?)[ \t]*#*[ \t]*$")
 
-#: Longueur (caractères) de la fenêtre de contexte retenue pour un chunk.
-CHUNK_WINDOW = 160
+#: Longueur (caractères) maximale d'un chunk : une section de cette taille
+#: ou moins reste un chunk unique ; au-delà, découpage par frontières de
+#: ligne/mot (jamais en plein mot).
+MAX_CHUNK_CHARS = 1200
+
+#: Chevauchement (caractères) visé entre deux sous-chunks consécutifs,
+#: lui aussi recalé sur une frontière de mot.
+CHUNK_OVERLAP = 150
 
 #: Colonnes indexées de ``chunks_fts``, dans l'ordre exact de la table
 #: virtuelle — la pondération ``bm25(...)`` de la recherche suit cet ordre.
@@ -86,34 +92,112 @@ def split_sections(text: str) -> list[dict]:
     return sections
 
 
-def _window(text: str, size: int = CHUNK_WINDOW) -> str:
-    """Fenêtre déterministe : premières lignes complètes tenant dans ``size``."""
-    text = text.strip()
-    if len(text) <= size:
-        return text
-    cut = text[:size]
-    keep, drop = cut.split("\n")[:-1], cut.split("\n")[-1]
-    return ("\n".join(keep) if keep else drop).strip()
+#: Motif des frontières de mot (mêmes classes Unicode que la tokenisation
+#: FTS5 ``unicode61`` et que la recherche) : espaces, retours à la ligne,
+#: ponctuation.
+_WORD_BOUNDARY_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _snap_to_word_boundary(text: str, pos: int) -> int:
+    """Position ``pos`` recalée sur la frontière de mot la plus proche.
+
+    En plein mot, on revient à la fin du mot précédent (jamais au milieu
+    d'un mot) ; en dehors d'un mot, ``pos`` est déjà sur une frontière.
+    """
+    if not (0 < pos < len(text)):
+        return pos
+    for match in _WORD_BOUNDARY_RE.finditer(text):
+        if match.start() <= pos < match.end():
+            return match.start()
+        if match.start() > pos:
+            break
+    return pos
+
+
+def _split_long_content(content: str) -> list[tuple[int, str]]:
+    """Découpe une longue section en sous-chunks aux frontières de ligne/mot.
+
+    Retourne des paires ``(offset, piece)`` où ``offset`` est la position
+    réelle du morceau dans ``content``. Chaque sous-chunk vise
+    ``MAX_CHUNK_CHARS`` caractères, arrondi à la frontière de ligne la plus
+    proche ; si une ligne unique dépasse cette taille, la coupe retombe sur
+    une frontière de mot. Le début de chaque sous-chunk (hors premier) est
+    recalé ~``CHUNK_OVERLAP`` caractères plus tôt, sur une frontière de
+    mot, pour qu'une phrase coupée reste entière d'un côté au moins.
+    Déterministe, aucune coupure en plein mot.
+    """
+    if len(content) <= MAX_CHUNK_CHARS:
+        return [(0, content)]
+    pieces: list[tuple[int, str]] = []
+
+    def emit(offset: int, text: str) -> None:
+        stripped = text.lstrip()
+        offset += len(text) - len(stripped)
+        if stripped.strip():
+            pieces.append((offset, stripped.strip()))
+
+    lines = content.split("\n")
+    buf: list[str] = []
+    buf_offset = 0
+    size = 0
+    line_offset = 0
+    for line in lines:
+        extra = len(line) + (1 if buf else 0)
+        if buf and size + extra > MAX_CHUNK_CHARS:
+            tail = "\n".join(buf)
+            emit(buf_offset, tail)
+            keep_from = _snap_to_word_boundary(
+                tail, max(0, len(tail) - CHUNK_OVERLAP)
+            )
+            buf = [tail[keep_from:], line]
+            buf_offset = buf_offset + keep_from
+            size = len(buf[0]) + 1 + len(line)
+        elif len(line) > MAX_CHUNK_CHARS:
+            if buf:
+                emit(buf_offset, "\n".join(buf))
+                buf, size = [], 0
+            rest_offset = line_offset
+            rest = line
+            while len(rest) > MAX_CHUNK_CHARS:
+                cut = _snap_to_word_boundary(rest, MAX_CHUNK_CHARS)
+                if cut <= 0:  # ligne sans frontière de mot : seule exception
+                    cut = MAX_CHUNK_CHARS
+                emit(rest_offset, rest[:cut])
+                keep_from = _snap_to_word_boundary(
+                    rest, max(0, cut - CHUNK_OVERLAP)
+                )
+                rest_offset += keep_from
+                rest = rest[keep_from:]
+            buf, buf_offset, size = [rest], rest_offset, len(rest)
+        else:
+            if not buf:
+                buf_offset = line_offset
+            buf.append(line)
+            size += extra
+        line_offset += len(line) + 1
+    if buf:
+        emit(buf_offset, "\n".join(buf))
+    return pieces
 
 
 def _chunks_for(rel_path: str, sections: Sequence[dict]) -> list[tuple]:
     """Chunks (rel_path, section_title, line_start, content) pour un fichier.
 
-    Les très longues sections sont découpées en fenêtres de ``CHUNK_WINDOW``
-    lignes, numérotées pour rester déterministes.
+    Les sections de plus de ``MAX_CHUNK_CHARS`` caractères sont découpées
+    en sous-chunks aux frontières de ligne/mot (voir
+    ``_split_long_content``) ; le ``line_start`` de chaque sous-chunk est
+    recalculé à sa position réelle dans le fichier, ce qui garde la
+    vérification disque (``search._section_window``) exacte.
     """
     chunks: list[tuple] = []
     for sec in sections:
         content = sec["content"]
-        if len(content) <= CHUNK_WINDOW:
+        if len(content) <= MAX_CHUNK_CHARS:
             chunks.append((rel_path, sec["section_title"], sec["line_start"], content))
             continue
-        for offset in range(0, len(content), CHUNK_WINDOW):
-            window = _window(content[offset : offset + CHUNK_WINDOW])
-            if window:
-                chunks.append(
-                    (rel_path, sec["section_title"], sec["line_start"], window)
-                )
+        for offset, piece in _split_long_content(content):
+            line_start = sec["line_start"] + content.count("\n", 0, offset)
+            chunks.append((rel_path, sec["section_title"], line_start, piece))
     return chunks
 
 

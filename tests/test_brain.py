@@ -3,10 +3,13 @@
 Couverture : indexation incrémentale SHA-256, suppression/renommage de
 fichiers, allowlist stricte, BM25 sur caractères spéciaux, pondération par
 colonne (titre ×5 vs corps ×1), recherche en 2 passes (AND prioritaire,
-repli OR), pondération boost/demote, --live-only, extraits centrés sur le
-terme le plus rare, sections indexées en fin de très longs fichiers
-(> 1 700 lignes), repli propre quand Ollama est hors ligne (HTTP bouchonné),
-benchmark ``eval`` (>= 8/10).
+repli OR), pondération boost/demote, --live-only filtré en SQL avant LIMIT,
+extraits centrés sur le terme le plus rare, tokenisation alignée sur FTS5
+unicode61 (termes alphanumériques ``B2B``/``F12``), découpage en chunks et
+extraits jamais coupés en plein mot, AND sur termes éloignés (> 300 car.),
+sections indexées en fin de très longs fichiers (> 1 700 lignes), repli
+propre quand Ollama est hors ligne (HTTP bouchonné), benchmark ``eval``
+(>= 8/10).
 """
 from __future__ import annotations
 
@@ -24,11 +27,20 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from brain.cli import OLLAMA_FALLBACK, ask_ollama, main  # noqa: E402
-from brain.indexer import index_vault, sha256_file, split_sections  # noqa: E402
+from brain.indexer import (  # noqa: E402
+    MAX_CHUNK_CHARS,
+    index_vault,
+    sha256_file,
+    split_sections,
+)
 from brain.search import (  # noqa: E402
     BM25_WEIGHTS,
     DEFAULT_BOOST_PREFIXES,
     DEFAULT_DEMOTE_PREFIXES,
+    FR_STOPWORDS,
+    _TOKEN_RE,
+    _make_snippet,
+    _query_tokens,
     sanitize_query,
     search_vault,
 )
@@ -495,16 +507,27 @@ def test_title_match_beats_isolated_body_occurrence(tmp_path: Path) -> None:
             "WHERE chunks_fts MATCH '\"plan\" AND \"sauvegarde\" AND \"differentiel\"' "
             "ORDER BY bm25(chunks_fts)"
         ).fetchall()
+        # Scores BM25 ponderes bruts (avant l'arrondi d'affichage de Hit) :
+        # avec le decoupage 1200 car. par frontieres, les scores arrondis
+        # peuvent converger vers -0.0 ; le classement exact se lit ici.
+        weighted = conn.execute(
+            "SELECT c.rel_path, bm25(chunks_fts, 5.0, 1.0) AS s "
+            "FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
+            "WHERE chunks_fts MATCH '\"plan\" AND \"sauvegarde\" AND \"differentiel\"' "
+            "ORDER BY s"
+        ).fetchall()
     finally:
         conn.close()
     assert plain[0][0] == "corps-long.md"  # meilleur candidat brut = le corps dense
+    assert weighted[0][0] == "titre-exact.md"  # ponderation titre x5 : meilleur score brut
+    assert weighted[0][1] < weighted[1][1]
 
     # AVEC ponderation (titre x5), la section dont le titre porte les termes
     # remonte nettement devant la section longue ou seuls le corps et la
     # sous-section « Sauvegarde » contiennent les mots.
     hits = search_vault(db, "plan sauvegarde differentiel", top=2, vault=vault)
     assert [h.rel_path for h in hits] == ["titre-exact.md", "corps-long.md"]
-    assert hits[0].score < hits[1].score  # score BM25 plus bas = meilleur
+    assert hits[0].score <= hits[1].score  # score BM25 plus bas = meilleur
     assert hits[0].section_title == "Plan de sauvegarde differentiel"
 
 
@@ -668,6 +691,263 @@ def test_snippet_centers_on_rarest_token(tmp_path: Path) -> None:
     # (sur-represente) ni sur le debut de la section.
     assert "diagnostic" in hits[0].snippet
     assert "cache DNS" in hits[0].snippet
+
+
+# --------------------------------------------------------------------------
+# Tokenisation alignée sur SQLite FTS5 (unicode61) : termes alphanumériques
+# --------------------------------------------------------------------------
+
+def test_tokenizer_matches_fts5_on_alphanumeric_terms() -> None:
+    """Memes classes Unicode que FTS5 ``unicode61`` : jamais d'eclatement."""
+    assert _TOKEN_RE.findall("RGPD B2B F12 Q8 utf8 524") == [
+        "RGPD", "B2B", "F12", "Q8", "utf8", "524",
+    ]
+    # L'underscore est un separateur FTS5 : B_TOKEN -> B + TOKEN.
+    assert _TOKEN_RE.findall("B_TOKEN") == ["B", "TOKEN"]
+    # Mots outils courts retires, termes techniques jamais filtres.
+    assert _query_tokens("j d l c s n m t qu B2B 524 F12") == ["B2B", "524", "F12"]
+    for stop in ("j", "d", "l", "c", "s", "n", "m", "t", "qu"):
+        assert stop in FR_STOPWORDS
+    for technical in ("B2B", "524", "F12", "Q8", "utf8"):
+        assert technical.lower() not in FR_STOPWORDS
+
+
+def test_alphanumeric_query_ranks_real_term_over_lookalikes(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    write_note(
+        vault / "00-Cockpit" / "conformite.md",
+        "# Contrat\n"
+        "## Mention RGPD B2B\n"
+        "la mention rgpd b2b est affichee en pied de page contractuel\n",
+    )
+    write_note(
+        vault / "b" / "templates.md",
+        "# Gabarits\nle gabarit B_TOKEN est un espaceur de mise en page\n",
+    )
+    write_note(
+        vault / "brut.md",
+        "# Brut\n" + "b2b " * 60 + "rien d'autre dans cette note\n",
+    )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    hits = search_vault(db, "RGPD B2B", top=3, vault=vault)
+    assert hits, "la mention doit remonter"
+    assert hits[0].rel_path == "00-Cockpit/conformite.md"
+    assert hits[0].section_title == "Mention RGPD B2B"
+    assert "b2b" in hits[0].snippet.lower()
+    # « B2B » n'est plus eclate en « B » : B_TOKEN (tokens B + TOKEN) et
+    # b/templates ne peuvent plus se glisser dans la requete.
+    assert "b/templates.md" not in [h.rel_path for h in hits]
+
+
+# --------------------------------------------------------------------------
+# Découpage en chunks et extraits : jamais de coupure en plein mot
+# --------------------------------------------------------------------------
+
+def _chunks_of(db_path: Path, rel_path: str) -> list[tuple[int, str]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return [
+            (row[0], row[1])
+            for row in conn.execute(
+                "SELECT line_start, content FROM chunks WHERE rel_path = ? ORDER BY id",
+                (rel_path,),
+            )
+        ]
+    finally:
+        conn.close()
+
+
+def _on_word_boundaries(full_text: str, piece: str) -> bool:
+    """Le morceau ``piece`` ne coupe aucun mot du texte complet.
+
+    Verifie dans le texte d'origine (pas dans le morceau seul) : le mot
+    Unicode qui englobe le premier caractere du morceau doit demarrer
+    exactement sur lui, et celui qui englobe le dernier doit finir
+    exactement avec lui.
+    """
+    index = full_text.find(piece)
+    if index == -1:
+        return False
+
+    def word_at(position: int):
+        for match in _TOKEN_RE.finditer(full_text):
+            if match.start() <= position < match.end():
+                return match
+            if match.start() > position:
+                return None
+        return None
+
+    first = word_at(index)
+    if first is not None and first.start() != index:
+        return False
+    last = word_at(index + len(piece) - 1)
+    return last is None or last.end() == index + len(piece)
+
+
+def test_chunks_never_cut_words_and_keep_real_line_starts(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    # Une section > 1 700 caracteres : decoupee en sous-chunks aux frontieres
+    # de ligne/mot, chacun avec son line_start reel dans le fichier.
+    lignes = [
+        f"ligne {i} diagnostic passerelle reseau parametre {i} " + "x" * 40
+        for i in range(1, 21)
+    ]
+    write_note(vault / "journal.md", "# Journal\n" + "\n".join(lignes) + "\n")
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    chunks = _chunks_of(db, "journal.md")
+    assert len(chunks) >= 2  # la section longue est bien decoupee
+    full_text = (vault / "journal.md").read_text(encoding="utf-8")
+    lines_note = full_text.splitlines()
+    for line_start, content in chunks:
+        assert len(content) <= MAX_CHUNK_CHARS
+        # Aucune coupe en plein mot : le chunk commence et finit sur une
+        # frontiere de mot Unicode (verifiee dans le texte d'origine).
+        assert content == content.strip()
+        assert _on_word_boundaries(full_text, content), "coupe en plein mot"
+        # Le line_start annonce la vraie ligne du fichier : la premiere
+        # ligne du chunk est un suffixe (egalite si debut de ligne) de la
+        # ligne annoncee.
+        assert content.splitlines()[0] in lines_note[line_start - 1]
+
+    # Un terme en fin de section (derriere la premiere frontiere de
+    # decoupage) reste retrouve et verifie sur disque.
+    hits = search_vault(db, "diagnostic passerelle", top=3, vault=vault)
+    assert hits
+    assert hits[0].section_title == "Journal"
+
+
+def test_reindex_replaces_old_short_chunks(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    # Corps > 1 200 caracteres : la section est decoupee, puis modifiee et
+    # reindexee — les anciens fragments courts doivent tous disparaitre.
+    lignes = [f"suivi ligne {i} " + "y" * 40 for i in range(1, 31)]
+    note = write_note(vault / "journal.md", "# Journal\n" + "\n".join(lignes) + "\n")
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    def max_chunk_len() -> int:
+        conn = sqlite3.connect(db)
+        try:
+            return conn.execute("SELECT MAX(LENGTH(content)) FROM chunks").fetchone()[0]
+        finally:
+            conn.close()
+
+    # L'ancienne taille de fenetre (160 car.) ne doit plus jamais reapparaitre.
+    assert max_chunk_len() > 160
+
+    note.write_text("# Journal\n" + "\n".join(l + " bis" for l in lignes) + "\n", encoding="utf-8")
+    summary = index_vault(vault, db, ["."])
+    assert (summary.indexed, summary.unchanged, summary.removed) == (1, 0, 0)
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] >= 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
+            "WHERE LENGTH(c.content) <= 160"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert max_chunk_len() > 160
+
+
+def test_snippets_never_cut_words_midway(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    # Section > 1 700 caracteres, une seule ligne : l'extrait doit etre cale
+    # sur des frontieres de mot, ni au debut ni a la fin.
+    mots = " ".join(f"terme{i}" for i in range(1, 241))
+    write_note(vault / "dense.md", f"# Dense\n{mots} diagnostic reseau\n")
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    full_text = (vault / "dense.md").read_text(encoding="utf-8")
+    chunks = _chunks_of(db, "dense.md")
+    assert len(chunks) >= 2
+    for _, content in chunks:
+        assert _on_word_boundaries(full_text, content), "chunk coupe en plein mot"
+
+    hits = search_vault(db, "diagnostic", top=3, vault=vault)
+    assert hits
+    for hit in hits:
+        body = hit.snippet.strip("…")
+        assert body == body.strip()
+        assert "diagnostic" in hit.snippet
+        # L'extrait est un passage continu du fichier, cale sur des
+        # frontieres de mot aux deux bouts (verifie dans le texte source).
+        assert _on_word_boundaries(full_text, body), "extrait coupe en plein mot"
+
+
+# --------------------------------------------------------------------------
+# Passe AND : termes tres eloignes dans une meme section (> 300 caracteres)
+# --------------------------------------------------------------------------
+
+def test_and_pass_matches_terms_far_apart(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    write_note(
+        vault / "loin.md",
+        "# Eloigne\nle premier terme alpha "
+        + "remplissage " * 40
+        + " puis le second terme beta plus loin\n",
+    )
+    write_note(
+        vault / "proche.md",
+        "# Proche\nalpha beta cote a cote\n",
+    )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    # FTS5 est non positionnel : la passe AND doit retrouver la section ou
+    # les deux termes sont separes de plus de 300 caracteres.
+    assert len("remplissage " * 40) > 300
+    hits = search_vault(db, "alpha beta", top=2, vault=vault)
+    assert {h.rel_path for h in hits} == {"loin.md", "proche.md"}
+    loin = [h for h in hits if h.rel_path == "loin.md"][0]
+    assert loin.section_title == "Eloigne"
+    assert "alpha" in loin.snippet or "beta" in loin.snippet
+
+
+# --------------------------------------------------------------------------
+# --live-only : filtre SQL avant LIMIT, jamais evince par le bassin AND
+# --------------------------------------------------------------------------
+
+def test_live_only_survives_better_ranked_non_live_chunks(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    write_note(
+        vault / "00-Cockpit" / "etat.md",
+        "# Etat courant\ndeploiement maquette en cours de revue\n",
+    )
+    # 35 chunks non-live, tous mieux classes au BM25 brut que la note
+    # vivante : sans filtre SQL avant LIMIT, ils saturent le bassin AND
+    # (max(top*5, 25)) et la note vivante disparait.
+    for i in range(35):
+        write_note(
+            vault / "archives" / f"vieux-{i}.md",
+            f"# Vieux plan {i}\n" + "deploiement " * 12 + f"archive numero {i}\n",
+        )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    # Sans --live-only, la note vivante est evincee du bassin : absente.
+    plain = search_vault(db, "deploiement", top=3, vault=vault)
+    assert "00-Cockpit/etat.md" not in [h.rel_path for h in plain]
+
+    # Avec --live-only, le filtre SQL (avant ORDER BY/LIMIT) la fait remonter.
+    hits = search_vault(db, "deploiement", top=3, vault=vault, live_only=True)
+    assert [h.rel_path for h in hits] == ["00-Cockpit/etat.md"]
+
+    # Prefixe booste personnalise : meme garantie.
+    hits = search_vault(
+        db,
+        "deploiement",
+        top=3,
+        vault=vault,
+        boost_prefixes=["00-Cockpit/"],
+        live_only=True,
+    )
+    assert [h.rel_path for h in hits] == ["00-Cockpit/etat.md"]
 
 
 # --------------------------------------------------------------------------

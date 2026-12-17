@@ -23,8 +23,11 @@ from typing import Sequence
 
 from .indexer import open_db
 
-#: Tokens : suites de lettres (accents conservés) ou suites de chiffres.
-_TOKEN_RE = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
+#: Tokens : suites alphanumériques (accents conservés), underscores exclus —
+#: mêmes classes que le tokenizer FTS5 ``unicode61`` : ``B2B``, ``F12``,
+#: ``Q8``, ``utf8`` ou ``524`` restent des tokens uniques (et ``B_TOKEN``
+#: devient ``B`` + ``TOKEN``, comme à l'indexation).
+_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 #: Bornes de section (mêmes règles que l'indexeur) pour la vérification disque.
 _BOUNDARY_RE = re.compile(r"#{1,3}[ \t]+\S")
@@ -43,7 +46,7 @@ FR_STOPWORDS = frozenset({
     "ton", "tu", "un", "une", "vraiment", "vos", "votre", "vous", "y",
     "est", "sont", "être", "avoir", "comme", "aussi", "très", "entre",
     "vers", "chez", "sans", "sous", "donc", "car", "si", "tout", "tous",
-    "toute", "toutes", "c", "d", "j", "l", "n", "s", "t",
+    "toute", "toutes", "c", "d", "j", "l", "m", "n", "s", "t",
     # mots « dossier » très fréquents dans les notes d'état (sans accent) :
     "probleme", "regle", "procedure", "eviter", "saturer",
 })
@@ -138,6 +141,24 @@ def _token_rarity(
     return rarity
 
 
+def _snap_outward(content: str, pos: int, forward: bool) -> int:
+    """Position ``pos`` recalée sur la frontière de mot la plus proche.
+
+    ``forward=True`` avance jusqu'à la fin du mot englobant (début
+    d'extrait), ``forward=False`` recule jusqu'au début du mot englobant
+    (fin d'extrait). En dehors d'un mot, ``pos`` est déjà sur une
+    frontière et reste inchangée.
+    """
+    if not (0 < pos < len(content)):
+        return pos
+    for match in _TOKEN_RE.finditer(content):
+        if match.start() < pos < match.end():  # en plein mot : on recale
+            return match.end() if forward else match.start()
+        if match.start() >= pos:  # déjà sur une frontière
+            break
+    return pos
+
+
 def _make_snippet(
     content: str, tokens: Sequence[str], rarity: dict[str, float] | None = None
 ) -> str:
@@ -154,11 +175,15 @@ def _make_snippet(
     best_position, best_key = -1, (math.inf, 0)
     for token in tokens:
         needle = token.lower()
+        # Ancrage sur frontière de mot (mêmes classes Unicode que le
+        # tokenizer FTS5) : « B2B » n'ancre plus dans « abb2bcd », ni
+        # l'ancrage du snippet au milieu d'un mot.
         positions: list[int] = []
-        index = lowered.find(needle)
-        while index != -1:
-            positions.append(index)
-            index = lowered.find(needle, index + 1)
+        for match in re.finditer(
+            rf"[^\W_]*{re.escape(needle)}[^\W_]*", lowered
+        ):
+            if match.group(0) == needle:
+                positions.append(match.start())
         if not positions:
             continue
         df = 1.0 if rarity is None else rarity.get(token, 1.0)
@@ -171,6 +196,10 @@ def _make_snippet(
     else:
         start = max(0, best_position - SNIPPET_RADIUS // 2)
         end = min(len(content), best_position + SNIPPET_RADIUS)
+        # Recalage sur frontière de mot : ni le début ni la fin de
+        # l'extrait ne coupent un mot en deux.
+        start = _snap_outward(content, start, forward=True)
+        end = _snap_outward(content, end, forward=False)
     snippet = " ".join(content[start:end].split())
     if start:
         snippet = "…" + snippet
@@ -232,8 +261,40 @@ def _weighted_score(
     return score
 
 
+def _live_filter_sql(
+    prefixes: Sequence[str],
+) -> tuple[str, list[str]]:
+    """Clause ``AND`` SQL filtrant ``c.rel_path`` sur les préfixes boostés.
+
+    Utilisée quand ``live_only=True`` : le filtre s'applique **avant**
+    ``ORDER BY bm25(...) LIMIT ?`` — des chunks hors liste ne peuvent donc
+    plus saturer ``limit`` et évincer les notes vivantes. Sémantique
+    identique à ``_match_prefix`` (sous-chemin, insensible à la casse),
+    en requête paramétrée.
+    """
+    usable = [prefix for prefix in prefixes if prefix]
+    if not usable:
+        return "", []
+    clauses = " OR ".join(
+        r"lower(c.rel_path) LIKE ? ESCAPE '\'" for _ in usable
+    )
+    params = [
+        "%"
+        + prefix.lower()
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+        + "%"
+        for prefix in usable
+    ]
+    return f" AND ({clauses})", params
+
+
 def _fts_rows(
-    conn: sqlite3.Connection, fts_query: str, limit: int
+    conn: sqlite3.Connection,
+    fts_query: str,
+    limit: int,
+    live_prefixes: Sequence[str] | None = None,
 ) -> list[sqlite3.Row]:
     """Une passe FTS5 triée par score BM25 croissant (meilleur d'abord).
 
@@ -243,15 +304,22 @@ def _fts_rows(
     ``chunks_fts`` (``section_title`` 5.0, ``content`` 1.0) : une section
     dont le **titre** porte les termes bat une section longue qui n'en
     contient qu'un seul dans son corps.
+
+    ``live_prefixes`` : si fourni (``live_only``), les chemins correspondant
+    à ces préfixes sont filtrés en SQL (``WHERE`` paramétré sur
+    ``c.rel_path``) avant le tri et le ``LIMIT``.
     """
     weights = ", ".join(f"{weight}" for weight in BM25_WEIGHTS)
+    live_sql, live_params = (
+        _live_filter_sql(live_prefixes) if live_prefixes is not None else ("", [])
+    )
     return conn.execute(
         "SELECT c.rel_path, c.section_title, c.line_start, c.content, "
         f"       bm25(chunks_fts{', ' if weights else ''}{weights}) AS score "
         "FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
-        "WHERE chunks_fts MATCH ? "
+        f"WHERE chunks_fts MATCH ?{live_sql} "
         f"ORDER BY bm25(chunks_fts{', ' if weights else ''}{weights}) LIMIT ?",
-        (fts_query, limit),
+        (fts_query, *live_params, limit),
     ).fetchall()
 
 
@@ -277,7 +345,10 @@ def search_vault(
       sur les chemins relatifs (listes génériques par défaut, voir
       ``DEFAULT_BOOST_PREFIXES`` / ``DEFAULT_DEMOTE_PREFIXES``) ;
     - ``live_only`` : ne conserve que les chemins correspondant aux préfixes
-      boostés (questions d'état courant) ;
+      boostés (questions d'état courant) ; le filtre est appliqué en SQL
+      (``WHERE`` paramétré sur ``c.rel_path``) avant ``ORDER BY`` et
+      ``LIMIT`` — des chunks mieux classés mais hors liste ne peuvent plus
+      saturer le bassin de candidats ;
     - si ``vault`` est fourni, chaque citation est revérifiée sur disque ;
       une référence non vérifiée est écartée.
     """
@@ -315,11 +386,15 @@ def search_vault(
     conn = open_db(db_path)
     try:
         rarity = _token_rarity(conn, tokens)
-        absorb(_fts_rows(conn, _quoted(tokens, "AND"), limit), 0)
+        # live_only : le filtre SQL s'applique avant ORDER BY/LIMIT — les
+        # notes vivantes ne peuvent plus être évincées du bassin de
+        # candidats par des chunks mieux classés mais hors liste.
+        live = boost if live_only else None
+        absorb(_fts_rows(conn, _quoted(tokens, "AND"), limit, live), 0)
         if len(best) < top_n or live_only:
             # Repli OR : complète seulement si AND est trop maigre (ou si
             # live_only a besoin d'élargir le bassin de candidats).
-            absorb(_fts_rows(conn, _quoted(tokens, "OR"), limit), 1)
+            absorb(_fts_rows(conn, _quoted(tokens, "OR"), limit, live), 1)
     finally:
         conn.close()
 
