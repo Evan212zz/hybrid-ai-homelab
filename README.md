@@ -161,6 +161,14 @@ Garanties de la V1 :
   par une passe ``OR`` seulement si elle est trop maigre — les hits ``AND``
   restent devant ; résultats dédupliqués par `(note, section)` — le
   meilleur score BM25 est conservé — et citations revérifiées sur disque ;
+- **BM25 pondéré par colonne** : `bm25(chunks_fts, 5.0, 1.0)` — une
+  correspondance dans le **titre** de la section compte cinq fois plus que
+  dans le corps : une section dont le titre porte les termes remonte
+  nettement devant une section longue qui n'en contient qu'un dans son
+  texte ;
+- **fichiers très longs couverts** : les sections situées en fin de fichier
+  Markdown de plus de 1 700 lignes sont indexées, retrouvées et vérifiées
+  sur disque (test de non-régression dédié) ;
 - **autorité configurable** : `--boost-prefix` / `--demote-prefix`
   (répétables) bonusent ou dégradent le classement selon des préfixes de
   chemins purement génériques (défauts : boost `00-Cockpit/`, `compass/`,
@@ -213,14 +221,14 @@ hybrid-ai-homelab/
 ├── brain.py                       ← relais : `python -m brain` depuis la racine
 ├── src/brain/
 │   ├── indexer.py                 ← index incrémental SQLite FTS5 (SHA-256, allowlist)
-│   ├── search.py                  ← BM25 2 passes (AND→OR) + citations vérifiées (Python pur)
+│   ├── search.py                  ← BM25 2 passes (AND→OR), titre ×5 + citations vérifiées (Python pur)
 │   ├── cli.py                     ← CLI lecture seule : index / search / ask / eval
 │   └── __main__.py                ← point d'entrée `python -m brain`
 ├── examples/
 │   ├── demo_vault/                ← 5 notes techniques fictives (démo testable)
 │   └── eval_questions.json        ← 10 questions — benchmark Recall@3
 ├── tests/
-│   └── test_brain.py              ← indexation, allowlist, 2 passes, boost/demote, repli, eval
+│   └── test_brain.py              ← indexation, allowlist, 2 passes, titre ×5, boost/demote, fichiers > 1 700 lignes, repli, eval
 ├── config/
 │   └── opencode.example.jsonc     ← config OpenCode commentée (2 providers + capacités)
 ├── agents/

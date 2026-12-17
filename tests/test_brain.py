@@ -1,10 +1,12 @@
 """Tests unitaires du moteur de mémoire locale ``brain``.
 
 Couverture : indexation incrémentale SHA-256, suppression/renommage de
-fichiers, allowlist stricte, BM25 sur caractères spéciaux, recherche en
-2 passes (AND prioritaire, repli OR), pondération boost/demote, --live-only,
-extraits centrés sur le terme le plus rare, repli propre quand Ollama est
-hors ligne (HTTP bouchonné), benchmark ``eval`` (>= 8/10).
+fichiers, allowlist stricte, BM25 sur caractères spéciaux, pondération par
+colonne (titre ×5 vs corps ×1), recherche en 2 passes (AND prioritaire,
+repli OR), pondération boost/demote, --live-only, extraits centrés sur le
+terme le plus rare, sections indexées en fin de très longs fichiers
+(> 1 700 lignes), repli propre quand Ollama est hors ligne (HTTP bouchonné),
+benchmark ``eval`` (>= 8/10).
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ if str(SRC) not in sys.path:
 from brain.cli import OLLAMA_FALLBACK, ask_ollama, main  # noqa: E402
 from brain.indexer import index_vault, sha256_file, split_sections  # noqa: E402
 from brain.search import (  # noqa: E402
+    BM25_WEIGHTS,
     DEFAULT_BOOST_PREFIXES,
     DEFAULT_DEMOTE_PREFIXES,
     sanitize_query,
@@ -450,6 +453,62 @@ def test_two_pass_and_hits_before_or_hits(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------
+# Pondération BM25 par colonne : le titre porte les termes
+# --------------------------------------------------------------------------
+
+def test_bm25_weights_match_fts_column_order() -> None:
+    """Un poids par colonne de ``chunks_fts``, dans l'ordre exact de la table."""
+    from brain.indexer import FTS_COLUMNS
+
+    assert FTS_COLUMNS == ("section_title", "content")
+    assert len(BM25_WEIGHTS) == len(FTS_COLUMNS)
+    # section_title doit être nettement plus lourd que content.
+    assert BM25_WEIGHTS[0] >= 3 * BM25_WEIGHTS[1]
+
+
+def test_title_match_beats_isolated_body_occurrence(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    write_note(
+        vault / "titre-exact.md",
+        "# Plan de sauvegarde differentiel\n"
+        "le plan est relu chaque lundi matin\n",
+    )
+    write_note(
+        vault / "corps-long.md",
+        "# Sauvegarde\n"
+        + "plan de sauvegarde regulier " * 20
+        + "le rapport differentiel differentiel differentiel differentiel est cite ici\n"
+        + "plan de sauvegarde regulier " * 20
+        + "fin du bloc dense\n",
+    )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    # SANS ponderation, la section longue gagne au BM25 brut (corps sature
+    # en « plan »/« sauvegarde », « differentiel » repete en corps, titre
+    # hors sujet) : c'est le mauvais reflexe que la ponderation titre x5
+    # doit corriger.
+    conn = sqlite3.connect(db)
+    try:
+        plain = conn.execute(
+            "SELECT c.rel_path FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
+            "WHERE chunks_fts MATCH '\"plan\" AND \"sauvegarde\" AND \"differentiel\"' "
+            "ORDER BY bm25(chunks_fts)"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert plain[0][0] == "corps-long.md"  # meilleur candidat brut = le corps dense
+
+    # AVEC ponderation (titre x5), la section dont le titre porte les termes
+    # remonte nettement devant la section longue ou seuls le corps et la
+    # sous-section « Sauvegarde » contiennent les mots.
+    hits = search_vault(db, "plan sauvegarde differentiel", top=2, vault=vault)
+    assert [h.rel_path for h in hits] == ["titre-exact.md", "corps-long.md"]
+    assert hits[0].score < hits[1].score  # score BM25 plus bas = meilleur
+    assert hits[0].section_title == "Plan de sauvegarde differentiel"
+
+
+# --------------------------------------------------------------------------
 # Pondération d'autorité : boost / demote (options CLI homonymes)
 # --------------------------------------------------------------------------
 
@@ -609,6 +668,49 @@ def test_snippet_centers_on_rarest_token(tmp_path: Path) -> None:
     # (sur-represente) ni sur le debut de la section.
     assert "diagnostic" in hits[0].snippet
     assert "cache DNS" in hits[0].snippet
+
+
+# --------------------------------------------------------------------------
+# Non-régression : sections en fin de très longs fichiers (> 1 700 lignes)
+# --------------------------------------------------------------------------
+
+def test_sections_at_end_of_very_long_file_are_indexed(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    # 1 800 lignes : un long corps, une section perdue au milieu, puis une
+    # section toute en fin de fichier — les deux doivent être indexées ET
+    # vérifiables sur disque.
+    corps = "\n".join(f"remplissage de suivi ligne {i}" for i in range(1, 1790))
+    write_note(
+        vault / "tres-long.md",
+        "# Journal\n" + corps + "\n"
+        "# Section du milieu\nreleve intermediaire capteur\n"
+        "# Section de fin\nincident resolu par bascule du passerelle reseau\n",
+    )
+    db = tmp_path / "brain.db"
+    summary = index_vault(vault, db, ["."])
+    assert summary.indexed == 1
+    assert summary.chunks_total > 1  # la longue section est bien découpée
+
+    conn = sqlite3.connect(db)
+    try:
+        titles = {
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT section_title FROM chunks WHERE rel_path = 'tres-long.md'"
+            )
+        }
+    finally:
+        conn.close()
+    assert {"Section du milieu", "Section de fin"} <= titles
+
+    # Recherche + vérification disque : les sections de fin remontent avec
+    # leur vrai line_start (> 1 700), pas de faux rejet.
+    hits = search_vault(db, "incident passerelle", top=3, vault=vault)
+    assert [h.section_title for h in hits] == ["Section de fin"]
+    assert hits[0].line_start > 1700
+
+    hits = search_vault(db, "releve capteur", top=3, vault=vault)
+    assert [h.section_title for h in hits] == ["Section du milieu"]
 
 
 # --------------------------------------------------------------------------

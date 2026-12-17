@@ -6,10 +6,11 @@ sur disque : aucun LLM n'invente de lien.
 
 Deux passes de requête : d'abord ``AND`` (tous les termes présents), puis
 repli ``OR`` pour compléter si la passe ``AND`` est trop maigre — les
-correspondances ``AND`` restent toujours devant les ``OR``. Un bonus/malus de
-classement générique (``boost_prefixes`` / ``demote_prefixes``) fait remonter
-les notes « vivantes » et descendre les archives, sans jamais les faire
-disparaître.
+correspondances ``AND`` restent toujours devant les ``OR``. Le score FTS5
+est pondéré par colonne (``BM25_WEIGHTS`` : titre ×5, corps ×1) et un bonus/
+malus de classement générique (``boost_prefixes`` / ``demote_prefixes``) fait
+remonter les notes « vivantes » et descendre les archives, sans jamais les
+faire disparaître.
 """
 from __future__ import annotations
 
@@ -64,6 +65,14 @@ DEFAULT_DEMOTE_PREFIXES: tuple[str, ...] = (
 #: candidats proches, pas assez pour enterrer un très bon résultat archivé.
 BOOST_BONUS = 1.0
 DEMOTE_PENALTY = 1.0
+
+#: Pondération ``bm25(chunks_fts, ...)`` : un poids par colonne de la table
+#: virtuelle, dans l'ordre exact de ``indexer.FTS_COLUMNS``
+#: (``section_title`` d'abord, ``content`` ensuite). Une correspondance dans
+#: le **titre** pèse cinq fois plus que dans le corps : une section qui porte
+#: les termes dans son titre remonte nettement devant une section longue qui
+#: n'en contient qu'un seul dans son texte.
+BM25_WEIGHTS: tuple[float, ...] = (5.0, 1.0)
 
 #: Rayon (caractères) de l'extrait autour du terme le plus rare rencontré.
 SNIPPET_RADIUS = 90
@@ -226,13 +235,22 @@ def _weighted_score(
 def _fts_rows(
     conn: sqlite3.Connection, fts_query: str, limit: int
 ) -> list[sqlite3.Row]:
-    """Une passe FTS5 triée par score BM25 croissant (meilleur d'abord)."""
+    """Une passe FTS5 triée par score BM25 croissant (meilleur d'abord).
+
+    En FTS5, ``bm25()`` renvoie un score **négatif** : plus il est bas
+    (négatif), plus le document est pertinent — d'où ``ORDER BY`` croissant.
+    La pondération ``BM25_WEIGHTS`` suit l'ordre exact des colonnes de
+    ``chunks_fts`` (``section_title`` 5.0, ``content`` 1.0) : une section
+    dont le **titre** porte les termes bat une section longue qui n'en
+    contient qu'un seul dans son corps.
+    """
+    weights = ", ".join(f"{weight}" for weight in BM25_WEIGHTS)
     return conn.execute(
         "SELECT c.rel_path, c.section_title, c.line_start, c.content, "
-        "       bm25(chunks_fts) AS score "
+        f"       bm25(chunks_fts{', ' if weights else ''}{weights}) AS score "
         "FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
         "WHERE chunks_fts MATCH ? "
-        "ORDER BY bm25(chunks_fts) LIMIT ?",
+        f"ORDER BY bm25(chunks_fts{', ' if weights else ''}{weights}) LIMIT ?",
         (fts_query, limit),
     ).fetchall()
 

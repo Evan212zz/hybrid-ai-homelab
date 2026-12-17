@@ -23,6 +23,10 @@ _HEADING_RE = re.compile(r"^(#{1,3})[ \t]+(.*?)[ \t]*#*[ \t]*$")
 #: Longueur (caractères) de la fenêtre de contexte retenue pour un chunk.
 CHUNK_WINDOW = 160
 
+#: Colonnes indexées de ``chunks_fts``, dans l'ordre exact de la table
+#: virtuelle — la pondération ``bm25(...)`` de la recherche suit cet ordre.
+FTS_COLUMNS = ("section_title", "content")
+
 
 @dataclass
 class IndexSummary:
@@ -185,13 +189,12 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_rel ON chunks(rel_path);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-    section_title,
-    content,
+    {columns},
     content='chunks',
     content_rowid='id',
     tokenize='unicode61 remove_diacritics 2'
 );
-"""
+""".format(columns=",\n    ".join(FTS_COLUMNS))
 
 
 def open_db(db_path: Path) -> sqlite3.Connection:
