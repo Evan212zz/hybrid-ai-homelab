@@ -3,9 +3,17 @@
 Les références affichées (``rel_path``, ``section_title``, ``line_start``,
 ``snippet``, ``score``) sont construites à partir de SQLite puis revérifiées
 sur disque : aucun LLM n'invente de lien.
+
+Deux passes de requête : d'abord ``AND`` (tous les termes présents), puis
+repli ``OR`` pour compléter si la passe ``AND`` est trop maigre — les
+correspondances ``AND`` restent toujours devant les ``OR``. Un bonus/malus de
+classement générique (``boost_prefixes`` / ``demote_prefixes``) fait remonter
+les notes « vivantes » et descendre les archives, sans jamais les faire
+disparaître.
 """
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
@@ -22,19 +30,42 @@ _BOUNDARY_RE = re.compile(r"#{1,3}[ \t]+\S")
 
 #: Mots vides français (et quelques anglais) retirés des requêtes longues :
 #: ils font match partout dans le coffre et noient le classement BM25.
+#: Les termes techniques et les chiffres (``524``, ``RGPD``, ``B2B``,
+#: ``SQLite``, ``VRAM``…) ne sont jamais des mots vides.
 FR_STOPWORDS = frozenset({
-    "a", "au", "aucun", "aux", "avec", "ce", "cet", "cette", "ces",
-    "dans", "de", "des", "du", "elle", "en", "et", "eux", "il", "je", "la",
-    "le", "les", "leur", "leurs", "lui", "ma", "mais", "me", "mes", "mon",
-    "ne", "nos", "notre", "nous", "on", "ou", "où", "par", "pas", "pour",
-    "qu", "que", "quel", "quelle", "quelles", "quels", "qui", "sa", "se",
-    "ses", "son", "sur", "ta", "te", "tes", "ton", "tu", "un", "une",
-    "vos", "votre", "vous", "y", "est", "sont", "être", "avoir", "comme",
-    "aussi", "très", "entre", "vers", "chez", "sans", "sous", "donc",
-    "car", "si", "tout", "tous", "toute", "toutes", "c", "d", "j", "l", "n", "s", "t",
+    "a", "ai", "au", "aucun", "aux", "avec", "ce", "cet", "cette", "ces",
+    "comment", "dans", "de", "des", "du", "elle", "en", "et", "ete", "eux",
+    "il", "je", "la", "le", "les", "leur", "leurs", "lui", "ma", "mais",
+    "me", "mes", "mon", "ne", "nos", "notre", "nous", "ont", "on", "ou",
+    "où", "par", "pas", "pour", "qu", "que", "quel", "quelle", "quelles",
+    "quels", "qui", "sa", "se", "ses", "son", "sur", "ta", "te", "tes",
+    "ton", "tu", "un", "une", "vraiment", "vos", "votre", "vous", "y",
+    "est", "sont", "être", "avoir", "comme", "aussi", "très", "entre",
+    "vers", "chez", "sans", "sous", "donc", "car", "si", "tout", "tous",
+    "toute", "toutes", "c", "d", "j", "l", "n", "s", "t",
+    # mots « dossier » très fréquents dans les notes d'état (sans accent) :
+    "probleme", "regle", "procedure", "eviter", "saturer",
 })
 
-#: Rayon (caractères) de l'extrait autour du premier terme rencontré.
+#: Préfixes de chemins « faisant autorité » (état courant du coffre) qui
+#: reçoivent un bonus de classement — purement génériques, aucun nom de
+#: projet privé. ``--boost-prefix`` (CLI) remplace cette liste.
+DEFAULT_BOOST_PREFIXES: tuple[str, ...] = ("00-Cockpit/", "compass/", "COCKPIT_LIVE")
+
+#: Préfixes de chemins d'archives / brouillons qui reçoivent un malus —
+#: ils restent trouvés s'il n'y a rien de mieux. ``--demote-prefix`` (CLI)
+#: remplace cette liste.
+DEFAULT_DEMOTE_PREFIXES: tuple[str, ...] = (
+    "archives/", "archive/", "NUIT/", "FINALISATION/", "RAPPORT_",
+)
+
+#: Bonus/malus (en unités de score BM25, où plus bas = meilleur) appliqués
+#: aux chemins boostés/dégradés. Suffisamment fort pour réordonner des
+#: candidats proches, pas assez pour enterrer un très bon résultat archivé.
+BOOST_BONUS = 1.0
+DEMOTE_PENALTY = 1.0
+
+#: Rayon (caractères) de l'extrait autour du terme le plus rare rencontré.
 SNIPPET_RADIUS = 90
 
 
@@ -59,32 +90,78 @@ def _query_tokens(raw: str) -> list[str]:
     return kept or tokens
 
 
+def _quoted(tokens: Sequence[str], joiner: str) -> str:
+    """Tokens entre guillemets FTS5, reliés par ``joiner`` (``AND``/``OR``)."""
+    return f" {joiner} ".join(f'"{token}"' for token in tokens)
+
+
 def sanitize_query(raw: str) -> str:
-    """Transforme n'importe quelle saisie en requête FTS5 valide.
+    """Requête FTS5 de repli : tokens entre guillemets reliés par ``OR``.
 
     Les opérateurs et caractères spéciaux (``--preflight``, ``524``, ``"``,
-    ``*``, ``:``…) ne atteignent jamais le moteur en brut : seuls des tokens
-    entre guillemets, reliés par ``OR``. Sur les questions en français, les
-    mots vides (``quel``, ``est``, ``la``…) sont retirés — ils font match
-    partout et noient le classement BM25 — avec repli sur tous les tokens
-    si le filtre ne laisse rien. Retourne ``""`` si aucun token.
+    ``*``, ``:``…) ne atteignent jamais le moteur en brut. Sur les questions
+    en français, les mots vides (``quel``, ``est``, ``la``, ``comment``…)
+    sont retirés — ils font match partout et noient le classement BM25 —
+    avec repli sur tous les tokens si le filtre ne laisse rien. Retourne
+    ``""`` si aucun token.
     """
-    return " OR ".join(f'"{token}"' for token in _query_tokens(raw))
+    return _quoted(_query_tokens(raw), "OR")
 
 
-def _make_snippet(content: str, tokens: Sequence[str]) -> str:
-    """Extrait centré, en Python pur, sur le premier terme utile rencontré."""
+def _token_rarity(
+    conn: sqlite3.Connection, tokens: Sequence[str]
+) -> dict[str, float]:
+    """Fréquence documentaire (df, au sens IDF) de chaque token dans le corpus.
+
+    Un token générique (``note``, ``point``…) apparaît dans presque toutes
+    les sections : son df est élevé. Les chiffres, sigles et termes
+    techniques (``524``, ``RGPD``, ``VRAM``…) ont un df bas. La rareté
+    effective dans une section combine ce df et le nombre d'occurrences
+    locales, voir ``_make_snippet``.
+    """
+    rarity: dict[str, float] = {}
+    for token in dict.fromkeys(tokens):  # ordre conservé, doublons ignorés
+        df = conn.execute(
+            "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH ?",
+            (f'"{token}"',),
+        ).fetchone()[0]
+        rarity[token] = float(max(1, df))
+    return rarity
+
+
+def _make_snippet(
+    content: str, tokens: Sequence[str], rarity: dict[str, float] | None = None
+) -> str:
+    """Extrait centré, en Python pur, sur le terme le plus rare présent.
+
+    Le terme retenu est le plus rare : fréquence documentaire corpus
+    (``_token_rarity``) multipliée par le nombre d'occurrences locales dans
+    la section, au dénominateur. Un terme générique comme ``note``
+    (partout, répété) ne déplace donc plus l'extrait ; un terme technique
+    rare centre l'extrait sur le passage utile. À rareté égale, le terme
+    le plus long gagne.
+    """
     lowered = content.lower()
-    position = -1
+    best_position, best_key = -1, (math.inf, 0)
     for token in tokens:
-        index = lowered.find(token.lower())
-        if index != -1 and (position == -1 or index < position):
-            position = index
-    if position == -1:
+        needle = token.lower()
+        positions: list[int] = []
+        index = lowered.find(needle)
+        while index != -1:
+            positions.append(index)
+            index = lowered.find(needle, index + 1)
+        if not positions:
+            continue
+        df = 1.0 if rarity is None else rarity.get(token, 1.0)
+        score = 1.0 / (df * len(positions))
+        key = (-score, -len(token))
+        if key < best_key:
+            best_position, best_key = positions[0], key
+    if best_position == -1:
         start, end = 0, SNIPPET_RADIUS
     else:
-        start = max(0, position - SNIPPET_RADIUS // 2)
-        end = min(len(content), position + SNIPPET_RADIUS)
+        start = max(0, best_position - SNIPPET_RADIUS // 2)
+        end = min(len(content), best_position + SNIPPET_RADIUS)
     snippet = " ".join(content[start:end].split())
     if start:
         snippet = "…" + snippet
@@ -124,55 +201,118 @@ def _section_window(lines: Sequence[str], start: int) -> str:
     return " ".join(" ".join(buf).split())
 
 
+def _match_prefix(rel_path: str, prefixes: Sequence[str]) -> bool:
+    """Le chemin relatif contient l'un des préfixes (à la racine ou en
+    sous-chemin, insensible à la casse)."""
+    lowered = rel_path.lower()
+    return any(prefix.lower() in lowered for prefix in prefixes if prefix)
+
+
+def _weighted_score(
+    rel_path: str,
+    bm25: float,
+    boost_prefixes: Sequence[str],
+    demote_prefixes: Sequence[str],
+) -> float:
+    """Score de classement : BM25 (plus bas = meilleur) + bonus/malus."""
+    score = bm25
+    if _match_prefix(rel_path, boost_prefixes):
+        score -= BOOST_BONUS
+    if _match_prefix(rel_path, demote_prefixes):
+        score += DEMOTE_PENALTY
+    return score
+
+
+def _fts_rows(
+    conn: sqlite3.Connection, fts_query: str, limit: int
+) -> list[sqlite3.Row]:
+    """Une passe FTS5 triée par score BM25 croissant (meilleur d'abord)."""
+    return conn.execute(
+        "SELECT c.rel_path, c.section_title, c.line_start, c.content, "
+        "       bm25(chunks_fts) AS score "
+        "FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
+        "WHERE chunks_fts MATCH ? "
+        "ORDER BY bm25(chunks_fts) LIMIT ?",
+        (fts_query, limit),
+    ).fetchall()
+
+
 def search_vault(
     db_path: Path,
     query: str,
     top: int = 5,
     vault: Path | None = None,
+    boost_prefixes: Sequence[str] | None = None,
+    demote_prefixes: Sequence[str] | None = None,
+    live_only: bool = False,
 ) -> list[Hit]:
-    """Interroge FTS5 (``ORDER BY bm25(chunks_fts)``) et construit les hits.
+    """Recherche FTS5 en deux passes, ``AND`` prioritaire puis repli ``OR``.
 
-    Les candidats SQL sont sur-récupérés (``max(top * 5, 25)``) puis
-    dédupliqués par ``(rel_path, section_title)`` — meilleur score BM25
-    conservé — avant la troncature à ``top`` : sans cela, les fenêtres d'une
-    même longue section monopolisaient tous les slots.
-
-    Si ``vault`` est fourni, chaque citation est revérifiée sur disque ;
-    une référence non vérifiée est écartée.
+    - passe 1 : ``"t1" AND "t2"`` — si elle remplit déjà ``top`` slots
+      dédupliqués, la passe ``OR`` n'est pas lancée ;
+    - passe 2 : ``"t1" OR "t2"`` complète seulement si la passe 1 est trop
+      maigre, sans jamais dupliquer un ``(rel_path, section_title)`` déjà
+      retenu — les hits ``AND`` restent donc devant les hits ``OR`` ;
+    - candidats sur-récupérés (``max(top * 5, 25)``) puis dédupliqués par
+      ``(rel_path, section_title)``, meilleur score conservé ;
+    - ``boost_prefixes`` / ``demote_prefixes`` : bonus/malus de classement
+      sur les chemins relatifs (listes génériques par défaut, voir
+      ``DEFAULT_BOOST_PREFIXES`` / ``DEFAULT_DEMOTE_PREFIXES``) ;
+    - ``live_only`` : ne conserve que les chemins correspondant aux préfixes
+      boostés (questions d'état courant) ;
+    - si ``vault`` est fourni, chaque citation est revérifiée sur disque ;
+      une référence non vérifiée est écartée.
     """
     db_path = Path(db_path)
     if not db_path.exists():
         return []
-    fts_query = sanitize_query(query)
-    if not fts_query:
-        return []
     tokens = _query_tokens(query)
+    if not tokens:
+        return []
+    boost = tuple(boost_prefixes) if boost_prefixes is not None else DEFAULT_BOOST_PREFIXES
+    demote = (
+        tuple(demote_prefixes) if demote_prefixes is not None else DEFAULT_DEMOTE_PREFIXES
+    )
+    limit = max(max(1, int(top)) * 5, 25)
+    top_n = max(1, int(top))
+    best: dict[tuple[str, str], tuple[int, float, Hit]] = {}
+
+    def absorb(rows: Sequence[sqlite3.Row], pass_index: int) -> None:
+        for row in rows:  # rows déjà triées par score croissant (meilleur d'abord)
+            key = (row["rel_path"], row["section_title"])
+            if key in best:
+                continue  # passe AND prioritaire : jamais écrasée par OR
+            best[key] = (
+                pass_index,
+                _weighted_score(row["rel_path"], row["score"], boost, demote),
+                Hit(
+                    rel_path=row["rel_path"],
+                    section_title=row["section_title"],
+                    line_start=row["line_start"],
+                    snippet=_make_snippet(row["content"], tokens, rarity),
+                    score=round(row["score"], 4),
+                ),
+            )
+
     conn = open_db(db_path)
     try:
-        rows = conn.execute(
-            "SELECT c.rel_path, c.section_title, c.line_start, c.content, "
-            "       bm25(chunks_fts) AS score "
-            "FROM chunks_fts f JOIN chunks c ON c.id = f.rowid "
-            "WHERE chunks_fts MATCH ? "
-            "ORDER BY bm25(chunks_fts) LIMIT ?",
-            (fts_query, max(max(1, int(top)) * 5, 25)),
-        ).fetchall()
+        rarity = _token_rarity(conn, tokens)
+        absorb(_fts_rows(conn, _quoted(tokens, "AND"), limit), 0)
+        if len(best) < top_n or live_only:
+            # Repli OR : complète seulement si AND est trop maigre (ou si
+            # live_only a besoin d'élargir le bassin de candidats).
+            absorb(_fts_rows(conn, _quoted(tokens, "OR"), limit), 1)
     finally:
         conn.close()
 
-    best: dict[tuple[str, str], Hit] = {}
-    for row in rows:  # rows déjà triées par score croissant (meilleur d'abord)
-        key = (row["rel_path"], row["section_title"])
-        if key in best:
-            continue
-        best[key] = Hit(
-            rel_path=row["rel_path"],
-            section_title=row["section_title"],
-            line_start=row["line_start"],
-            snippet=_make_snippet(row["content"], tokens),
-            score=round(row["score"], 4),
-        )
-    hits = sorted(best.values(), key=lambda hit: hit.score)[: max(1, int(top))]
+    # Les hits AND (passe 0) restent toujours devant les hits OR (passe 1) ;
+    # à l'intérieur de chaque passe, le score pondéré classe les candidats.
+    ranked = sorted(best.values(), key=lambda entry: (entry[0], entry[1]))
+    if live_only:
+        ranked = [
+            entry for entry in ranked if _match_prefix(entry[2].rel_path, boost)
+        ]
+    hits = [hit for _, _, hit in ranked[:top_n]]
     if vault is not None:
         hits = _verify(Path(vault), hits)
     return hits

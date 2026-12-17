@@ -3,7 +3,9 @@
 Usage :
     python -m brain index  --vault <chemin> --db <chemin> [--allow DIR ...] [--exclude MOTIF ...]
     python -m brain search "<requete>" --vault <chemin> --db <chemin> [--top 5]
+        [--boost-prefix P ...] [--demote-prefix P ...] [--live-only]
     python -m brain ask    "<question>" --vault <chemin> --db <chemin> [--model M]
+        [--boost-prefix P ...] [--demote-prefix P ...] [--live-only]
     python -m brain eval   --vault examples/demo_vault --questions examples/eval_questions.json
 
 Aucune donnée personnelle en dur : chemins et endpoint Ollama viennent des
@@ -22,7 +24,12 @@ from pathlib import Path
 from typing import Sequence
 
 from .indexer import index_vault
-from .search import Hit, search_vault
+from .search import (
+    DEFAULT_BOOST_PREFIXES,
+    DEFAULT_DEMOTE_PREFIXES,
+    Hit,
+    search_vault,
+)
 
 #: Endpoint Ollama par défaut (local uniquement — jamais de repli cloud).
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -91,10 +98,25 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ranking_options(args: argparse.Namespace) -> dict:
+    """Options de classement communes à ``search`` et ``ask``.
+
+    ``--boost-prefix`` / ``--demote-prefix`` non fournis -> listes génériques
+    par défaut (``DEFAULT_BOOST_PREFIXES`` / ``DEFAULT_DEMOTE_PREFIXES``).
+    """
+    return {
+        "boost_prefixes": list(args.boost_prefix) if args.boost_prefix else None,
+        "demote_prefixes": list(args.demote_prefix) if args.demote_prefix else None,
+        "live_only": bool(args.live_only),
+    }
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     vault = _resolve_vault(args)
     db = _resolve_db(args)
-    hits = search_vault(db, args.query, top=args.top, vault=vault)
+    hits = search_vault(
+        db, args.query, top=args.top, vault=vault, **_ranking_options(args)
+    )
     _print_hits(hits)
     return 0
 
@@ -142,7 +164,9 @@ def ask_ollama(
 def cmd_ask(args: argparse.Namespace) -> int:
     vault = _resolve_vault(args)
     db = _resolve_db(args)
-    hits = search_vault(db, args.question, top=ASK_TOP_K, vault=vault)
+    hits = search_vault(
+        db, args.question, top=ASK_TOP_K, vault=vault, **_ranking_options(args)
+    )
     answer = ask_ollama(
         args.question, hits, _resolve_ollama_url(args), args.model
     )
@@ -178,6 +202,33 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return 0 if passed >= args.min_pass else 1
 
 
+def _add_ranking_arguments(parser: argparse.ArgumentParser) -> None:
+    """Options de classement communes à ``search`` et ``ask``."""
+    parser.add_argument(
+        "--boost-prefix",
+        action="append",
+        metavar="MOTIF",
+        help="préfixe de chemin prioritaire (bonus de classement) ; "
+        "répéter l'option pour plusieurs préfixes ; remplace les défauts "
+        f"génériques {list(DEFAULT_BOOST_PREFIXES)}",
+    )
+    parser.add_argument(
+        "--demote-prefix",
+        action="append",
+        metavar="MOTIF",
+        help="préfixe de chemin d'archive (malus de classement, reste "
+        "trouvé s'il n'y a rien de mieux) ; répéter l'option pour "
+        "plusieurs préfixes ; remplace les défauts génériques "
+        f"{list(DEFAULT_DEMOTE_PREFIXES)}",
+    )
+    parser.add_argument(
+        "--live-only",
+        action="store_true",
+        help="ne renvoyer que les chemins correspondant aux préfixes boostés "
+        "(pratique pour les questions d'état courant)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="brain",
@@ -209,6 +260,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--vault", help="chemin du coffre (ou BRAIN_VAULT_PATH)")
     p_search.add_argument("--db", help="chemin de la base SQLite (ou BRAIN_DB_PATH, défaut : brain.db)")
     p_search.add_argument("--top", type=int, default=5, help="nombre de résultats")
+    _add_ranking_arguments(p_search)
     p_search.set_defaults(func=cmd_search)
 
     p_ask = sub.add_parser("ask", help="synthèse courte via Ollama local, sinon extraits")
@@ -220,6 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--ollama-url",
         help=f"endpoint Ollama (défaut : {DEFAULT_OLLAMA_URL} ou OLLAMA_HOST)",
     )
+    _add_ranking_arguments(p_ask)
     p_ask.set_defaults(func=cmd_ask)
 
     p_eval = sub.add_parser("eval", help="benchmark Recall@k sur un jeu de questions")
@@ -237,7 +290,18 @@ def build_parser() -> argparse.ArgumentParser:
 _QUERY_COMMANDS = ("search", "ask")
 
 #: Options attendues pour ces commandes (le reste = requête, même si "--x").
-_VALUE_FLAGS = ("--vault", "--db", "--top", "--model", "--ollama-url")
+_VALUE_FLAGS = (
+    "--vault",
+    "--db",
+    "--top",
+    "--model",
+    "--ollama-url",
+    "--boost-prefix",
+    "--demote-prefix",
+)
+
+#: Options sans valeur (à garder telles quelles devant la requête).
+_FLAG_FLAGS = ("--live-only",)
 
 
 def _protect_query(argv: list[str]) -> list[str]:
@@ -256,8 +320,8 @@ def _protect_query(argv: list[str]) -> list[str]:
         if token in _VALUE_FLAGS and index + 1 < len(argv):
             options.extend([token, argv[index + 1]])
             index += 2
-        elif token.startswith("-") and not query:
-            query.append(token)
+        elif token in _FLAG_FLAGS:
+            options.append(token)
             index += 1
         else:
             query.append(token)

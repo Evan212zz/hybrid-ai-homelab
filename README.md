@@ -131,6 +131,13 @@ python -m brain index --vault "C:\chemin\vers\le-coffre" --db brain.db `
 # ── Recherche : résultats sourcés en premier, requête dégonflée sans erreur ──
 python -m brain search "KV-cache VRAM" --vault "C:\chemin\vers\le-coffre" --db brain.db --top 5
 
+# ── Autorité : notes vivantes devant, archives en bas (mais retrouvées) ───────
+python -m brain search "déploiement" --vault "C:\chemin\vers\le-coffre" --db brain.db `
+    --boost-prefix 00-Cockpit/ --boost-prefix compass/ --demote-prefix archives/
+
+# ── État courant : seuls les chemins boostés (« vivants ») remontent ─────────
+python -m brain ask "quel est mon focus actif ?" --vault "C:\chemin\vers\le-coffre" --db brain.db --live-only
+
 # ── Question : synthèse via Ollama local, sinon extraits locaux ──────────────
 python -m brain ask "combien de VRAM occupe le 14B ?" --vault "C:\chemin\vers\le-coffre" --db brain.db `
     --model qwen2.5-coder:14b --ollama-url http://127.0.0.1:11434
@@ -149,9 +156,21 @@ Garanties de la V1 :
   `examples/demo_vault`, `*/examples/demo_vault`) comparés aux chemins
   relatifs normalisés en `/` ; une note déjà indexée qui correspond est
   purgée de SQLite/FTS5 (comptée dans `removed`) ;
-- **recherche propre** : mots vides français retirés des questions longues,
-  résultats dédupliqués par `(note, section)` — le meilleur score BM25 est
-  conservé — et citations revérifiées sur disque ;
+- **recherche en 2 passes** : mots vides français retirés des questions
+  longues, passe ``AND`` prioritaire (tous les termes présents) complétée
+  par une passe ``OR`` seulement si elle est trop maigre — les hits ``AND``
+  restent devant ; résultats dédupliqués par `(note, section)` — le
+  meilleur score BM25 est conservé — et citations revérifiées sur disque ;
+- **autorité configurable** : `--boost-prefix` / `--demote-prefix`
+  (répétables) bonusent ou dégradent le classement selon des préfixes de
+  chemins purement génériques (défauts : boost `00-Cockpit/`, `compass/`,
+  `COCKPIT_LIVE` ; malus `archives/`, `archive/`, `NUIT/`, `FINALISATION/`,
+  `RAPPORT_`) — un résultat dégradé reste trouvé s'il n'y a rien de mieux ;
+  `--live-only` ne renvoie que les chemins boostés (questions d'état
+  courant) ;
+- **extraits centrés** : l'extrait est centré sur le terme de requête le
+  plus rare de la section (fréquence documentaire corpus), pas sur le
+  premier mot générique venu ;
 - **aucun repli cloud** : si Ollama est injoignable ou dépasse le timeout de
   3 s, `ask` affiche proprement `[Ollama indisponible — extraits locaux
   uniquement]` suivi des passages trouvés ;
@@ -194,14 +213,14 @@ hybrid-ai-homelab/
 ├── brain.py                       ← relais : `python -m brain` depuis la racine
 ├── src/brain/
 │   ├── indexer.py                 ← index incrémental SQLite FTS5 (SHA-256, allowlist)
-│   ├── search.py                  ← BM25 + citations vérifiées sur disque (Python pur)
+│   ├── search.py                  ← BM25 2 passes (AND→OR) + citations vérifiées (Python pur)
 │   ├── cli.py                     ← CLI lecture seule : index / search / ask / eval
 │   └── __main__.py                ← point d'entrée `python -m brain`
 ├── examples/
 │   ├── demo_vault/                ← 5 notes techniques fictives (démo testable)
 │   └── eval_questions.json        ← 10 questions — benchmark Recall@3
 ├── tests/
-│   └── test_brain.py              ← indexation, allowlist, caractères spéciaux, repli, eval
+│   └── test_brain.py              ← indexation, allowlist, 2 passes, boost/demote, repli, eval
 ├── config/
 │   └── opencode.example.jsonc     ← config OpenCode commentée (2 providers + capacités)
 ├── agents/

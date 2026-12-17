@@ -1,8 +1,10 @@
 """Tests unitaires du moteur de mémoire locale ``brain``.
 
 Couverture : indexation incrémentale SHA-256, suppression/renommage de
-fichiers, allowlist stricte, BM25 sur caractères spéciaux, repli propre
-quand Ollama est hors ligne (HTTP bouchonné), benchmark ``eval`` (>= 8/10).
+fichiers, allowlist stricte, BM25 sur caractères spéciaux, recherche en
+2 passes (AND prioritaire, repli OR), pondération boost/demote, --live-only,
+extraits centrés sur le terme le plus rare, repli propre quand Ollama est
+hors ligne (HTTP bouchonné), benchmark ``eval`` (>= 8/10).
 """
 from __future__ import annotations
 
@@ -21,7 +23,12 @@ if str(SRC) not in sys.path:
 
 from brain.cli import OLLAMA_FALLBACK, ask_ollama, main  # noqa: E402
 from brain.indexer import index_vault, sha256_file, split_sections  # noqa: E402
-from brain.search import sanitize_query, search_vault  # noqa: E402
+from brain.search import (  # noqa: E402
+    DEFAULT_BOOST_PREFIXES,
+    DEFAULT_DEMOTE_PREFIXES,
+    sanitize_query,
+    search_vault,
+)
 
 DEMO_VAULT = ROOT / "examples" / "demo_vault"
 EVAL_QUESTIONS = ROOT / "examples" / "eval_questions.json"
@@ -253,6 +260,10 @@ def test_index_cli_accepts_exclude(
         ('que faire avec "guillemets" et * ? (parenthèses) ^:', '"faire" OR "guillemets" OR "parenthèses"'),  # mots vides retirés
         ("!!! ???", ""),
         ("c'est la", '"c" OR "est" OR "la"'),  # repli : tous les tokens si le filtre vide
+        (
+            "comment eviter le probleme 524",
+            '"524"',
+        ),  # mots vides elargis, chiffres intacts
     ],
 )
 def test_sanitize_query_never_breaks_fts_syntax(raw: str, expected: str) -> None:
@@ -412,6 +423,195 @@ def test_ask_cli_long_french_question_prints_several_excerpts(
 
 
 # --------------------------------------------------------------------------
+# Recherche en 2 passes : AND prioritaire, repli OR
+# --------------------------------------------------------------------------
+
+def test_two_pass_and_hits_before_or_hits(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    write_note(
+        vault / "deux-termes.md",
+        "# Les deux\nle terme alpha et le terme beta figurent ici ensemble\n",
+    )
+    write_note(
+        vault / "un-terme.md",
+        "# Un seul\n" + "alpha " * 40 + "et rien d'autre qui aide\n",
+    )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    # La passe AND (les deux termes) passe devant la passe OR, meme si le
+    # candidat OR est bien plus dense en « alpha » (meilleur BM25 brut).
+    hits = search_vault(db, "alpha beta", top=2, vault=vault)
+    assert [h.rel_path for h in hits] == ["deux-termes.md", "un-terme.md"]
+
+    # Passe AND seule quand elle suffit a remplir top.
+    hits = search_vault(db, "alpha beta", top=1, vault=vault)
+    assert [h.rel_path for h in hits] == ["deux-termes.md"]
+
+
+# --------------------------------------------------------------------------
+# Pondération d'autorité : boost / demote (options CLI homonymes)
+# --------------------------------------------------------------------------
+
+def test_boost_and_demote_prefixes_reorder_without_hiding(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    write_note(
+        vault / "archives/ancienne.md",
+        "# Note\nle mot cle important revient important deux fois ici, sous la poussiere\n",
+    )
+    write_note(
+        vault / "compass/active.md",
+        "# Note\nle mot cle important n apparait qu une seule fois ici\n",
+    )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    # Sans pondération (listes vides -> pas de defauts), l'archive gagne au
+    # BM25 brut (terme plus dense).
+    plain = search_vault(
+        db, "important", top=2, vault=vault, boost_prefixes=[], demote_prefixes=[]
+    )
+    assert [h.rel_path for h in plain] == [
+        "archives/ancienne.md",
+        "compass/active.md",
+    ]
+
+    # boost + malus : le chemin vivant passe devant l'archive, qui reste
+    # presente juste derriere.
+    hits = search_vault(
+        db,
+        "important",
+        top=2,
+        vault=vault,
+        boost_prefixes=["compass/"],
+        demote_prefixes=["archives/"],
+    )
+    assert [h.rel_path for h in hits] == [
+        "compass/active.md",
+        "archives/ancienne.md",
+    ]
+
+    # Le malus ne fait jamais disparaitre un resultat : s'il n'y a rien de
+    # mieux, l'archive degradee reste trouvee.
+    hits = search_vault(
+        db, "poussiere", top=1, vault=vault, demote_prefixes=["archives/"]
+    )
+    assert [h.rel_path for h in hits] == ["archives/ancienne.md"]
+
+
+def test_search_cli_boost_demote_and_live_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vault = tmp_path / "vault"
+    write_note(
+        vault / "archives/ancienne.md",
+        "# Note\nle mot cle important revient important deux fois ici\n",
+    )
+    write_note(
+        vault / "compass/active.md",
+        "# Note\nle mot cle important n apparait qu une seule fois ici\n",
+    )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    code = main(
+        [
+            "search",
+            "important",
+            "--vault",
+            str(vault),
+            "--db",
+            str(db),
+            "--boost-prefix",
+            "compass/",
+            "--demote-prefix",
+            "archives/",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    lines = [line for line in out.splitlines() if " > " in line]
+    assert lines[0].startswith("compass/active.md >")
+    assert lines[1].startswith("archives/ancienne.md >")
+
+    # --live-only : seuls les chemins boostes remontent.
+    code = main(
+        [
+            "search",
+            "important",
+            "--vault",
+            str(vault),
+            "--db",
+            str(db),
+            "--boost-prefix",
+            "compass/",
+            "--live-only",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "compass/active.md >" in out
+    assert "archives/ancienne.md" not in out
+
+
+def test_default_prefix_lists_are_generic() -> None:
+    """Listes par defaut purement generiques : aucun nom de projet prive."""
+    forbidden = "prospec" + "tion"  # construit : le scan du depot ne doit pas voir le littéral
+    assert "compass/" in DEFAULT_BOOST_PREFIXES
+    assert "archives/" in DEFAULT_DEMOTE_PREFIXES
+    assert not any(forbidden in prefix.lower() for prefix in DEFAULT_BOOST_PREFIXES)
+    assert not any(forbidden in prefix.lower() for prefix in DEFAULT_DEMOTE_PREFIXES)
+
+
+def test_live_only_keeps_only_boosted_paths(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    write_note(
+        vault / "00-Cockpit" / "etat.md",
+        "# Etat courant\nle deploiement actif est la maquette\n",
+    )
+    write_note(
+        vault / "archives" / "vieux.md",
+        "# Vieux plan\nle deploiement etait l ancienne version\n",
+    )
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    # Sans --live-only, les deux notes repondent.
+    assert {h.rel_path for h in search_vault(db, "deploiement", top=5, vault=vault)} == {
+        "00-Cockpit/etat.md",
+        "archives/vieux.md",
+    }
+
+    # Avec --live-only (liste boostee par defaut), seule la note vivante reste.
+    hits = search_vault(db, "deploiement", top=5, vault=vault, live_only=True)
+    assert [h.rel_path for h in hits] == ["00-Cockpit/etat.md"]
+
+
+# --------------------------------------------------------------------------
+# Extraits centres sur le terme le plus rare
+# --------------------------------------------------------------------------
+
+def test_snippet_centers_on_rarest_token(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    note = (
+        "# Note\n"
+        "note note note note note note note note note note note note note note\n"
+        "le diagnostic du reseau a echoue a cause du cache DNS local perime\n"
+        "note note note note note note note note note note note note note note\n"
+    )
+    write_note(vault / "note.md", note)
+    db = tmp_path / "brain.db"
+    index_vault(vault, db, ["."])
+
+    hits = search_vault(db, "note diagnostic", top=1, vault=vault)
+    assert len(hits) == 1
+    # L'extrait est centre sur « diagnostic » (rare), pas sur « note »
+    # (sur-represente) ni sur le debut de la section.
+    assert "diagnostic" in hits[0].snippet
+    assert "cache DNS" in hits[0].snippet
+
+
+# --------------------------------------------------------------------------
 # Ask : repli propre quand Ollama est hors ligne (HTTP bouchonné)
 # --------------------------------------------------------------------------
 
@@ -542,7 +742,8 @@ def test_eval_benchmark_recall_at_least_8(tmp_path: Path, capsys: pytest.Capture
 
 
 def test_repository_contains_no_personal_data() -> None:
-    """Garde-fou publication : aucune IP privée réelle, aucun chemin utilisateur.
+    """Garde-fou publication : aucune IP réelle, chemin utilisateur, e-mail
+    ni nom de projet privé dans les fichiers suivis.
 
     Les valeurs interdites sont dérivées de l'environnement au moment du
     test — rien de personnel n'est écrit en dur dans le dépôt. Seuls des
@@ -553,6 +754,8 @@ def test_repository_contains_no_personal_data() -> None:
 
     username = Path.home().name
     full_ipv4 = re.compile(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")
+    email_re = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+    private_project = "prospec" + "tion"  # construit : le test ne doit pas se signaler lui-meme
     scanned = [
         *(ROOT / name for name in ("README.md", "LICENSE", "brain.py")),
         *(
@@ -572,5 +775,9 @@ def test_repository_contains_no_personal_data() -> None:
             if not m.group(0).startswith("127.")
         ]
         assert not offenders, f"IP littérale {offenders[0]} trouvée dans {path}"
+        assert not email_re.search(text), f"e-mail trouvé dans {path}"
+        assert private_project not in text.lower(), (
+            f"nom de projet privé trouvé dans {path}"
+        )
         if len(username) >= 4:
             assert username not in text, f"chemin utilisateur trouvé dans {path}"
